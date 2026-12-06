@@ -1364,19 +1364,409 @@
     return new Uint8Array(out);
   }
 
+  function readAsciiClient(uint8, start, end) {
+    let out = '';
+    const lim = Math.min(uint8.length, end);
+    for (let i = Math.max(0, start); i < lim; i++) {
+      out += String.fromCharCode(uint8[i]);
+    }
+    return out;
+  }
+
+  function decodeUint8Client(uint8, forceUtf8 = false) {
+    if (!uint8 || uint8.length === 0) return '';
+    if (forceUtf8) {
+      return new TextDecoder('utf-8', { fatal: false }).decode(uint8);
+    }
+    const sliced = uint8.buffer.slice(uint8.byteOffset, uint8.byteOffset + uint8.byteLength);
+    return decodeArrayBufferClient(sliced);
+  }
+
+  function trimMobiTrailingClient(uint8, extraDataFlags) {
+    if (!extraDataFlags || !uint8 || uint8.length === 0) return uint8;
+    let end = uint8.length;
+    let flags = extraDataFlags >> 1;
+    while (flags > 0 && end > 0) {
+      if (flags & 1) {
+        let size = 0;
+        let shift = 0;
+        let pos = end - 1;
+        while (pos >= 0 && shift < 28) {
+          const b = uint8[pos--];
+          size |= (b & 0x7f) << shift;
+          shift += 7;
+          if ((b & 0x80) !== 0) break;
+        }
+        if (size > 0 && size <= end) end -= size;
+      }
+      flags >>= 1;
+    }
+    if ((extraDataFlags & 1) !== 0 && end > 0) {
+      const overlap = (uint8[end - 1] & 0x03) + 1;
+      if (overlap <= end) end -= overlap;
+    }
+    return uint8.subarray(0, end);
+  }
+
+  class HuffCdicClient {
+    constructor() {
+      this.dict1 = new Array(256);
+      this.mincode = new Array(33).fill(0);
+      this.maxcode = new Array(33).fill(0);
+      this.dictionary = [];
+      this.initialized = false;
+    }
+    loadHuff(buf) {
+      if (!buf || buf.length < 24 || readAsciiClient(buf, 0, 4) !== 'HUFF') return;
+      const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const t1Off = v.getUint32(8, false);
+      const t2Off = v.getUint32(12, false);
+      if (t1Off + 1024 > buf.length || t2Off + 256 > buf.length) return;
+      for (let i = 0; i < 256; i++) {
+        const w = v.getUint32(t1Off + i * 4, false);
+        const codelen = w & 0x1f;
+        const term = (w & 0x80) !== 0;
+        let maxcode = w >>> 8;
+        maxcode =
+          codelen > 0 ? Math.min(0xffffffff, (maxcode + 1) * 2 ** (32 - codelen) - 1) >>> 0 : 0xffffffff;
+        this.dict1[i] = { codelen, term, maxcode };
+      }
+      this.mincode[0] = 0;
+      this.maxcode[0] = 0xffffffff;
+      for (let i = 1; i <= 32; i++) {
+        const minVal = v.getUint32(t2Off + (i - 1) * 8, false);
+        const maxVal = v.getUint32(t2Off + (i - 1) * 8 + 4, false);
+        const mult = 2 ** (32 - i);
+        this.mincode[i] = Math.min(0xffffffff, minVal * mult) >>> 0;
+        this.maxcode[i] = Math.min(0xffffffff, (maxVal + 1) * mult - 1) >>> 0;
+      }
+      this.initialized = true;
+    }
+    loadCdic(buf) {
+      if (!buf || buf.length < 16 || readAsciiClient(buf, 0, 4) !== 'CDIC') return;
+      const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const phrases = v.getUint32(8, false);
+      const bits = v.getUint32(12, false);
+      const n = Math.min(1 << bits, Math.max(0, phrases - this.dictionary.length));
+      for (let i = 0; i < n; i++) {
+        if (16 + i * 2 + 2 > buf.length) break;
+        const off = v.getUint16(16 + i * 2, false);
+        const absOff = 16 + off;
+        if (absOff + 2 > buf.length) {
+          this.dictionary.push([new Uint8Array(0), 1]);
+          continue;
+        }
+        const lenField = v.getUint16(absOff, false);
+        const flag = (lenField & 0x8000) !== 0 ? 1 : 0;
+        const sliceLen = lenField & 0x7fff;
+        this.dictionary.push([buf.subarray(absOff + 2, Math.min(buf.length, absOff + 2 + sliceLen)), flag]);
+      }
+    }
+    unpack(data, depth = 0) {
+      if (!this.initialized || !data || data.length === 0) return data || new Uint8Array(0);
+      if (depth > 32) return new Uint8Array(0);
+      const padded = new Uint8Array(data.length + 8);
+      padded.set(data);
+      let bitsLeft = data.length * 8;
+      let bitPos = 0;
+      const chunks = [];
+      let totalLen = 0;
+      const read32 = (posBits) => {
+        const byteIdx = posBits >>> 3;
+        const bitShift = posBits & 7;
+        const hi =
+          ((padded[byteIdx] << 24) |
+            (padded[byteIdx + 1] << 16) |
+            (padded[byteIdx + 2] << 8) |
+            padded[byteIdx + 3]) >>>
+          0;
+        return bitShift === 0 ? hi : ((hi << bitShift) | (padded[byteIdx + 4] >>> (8 - bitShift))) >>> 0;
+      };
+      while (bitsLeft > 0) {
+        const x = read32(bitPos);
+        const entry = this.dict1[x >>> 24];
+        let codelen = entry.codelen;
+        let maxcode = entry.maxcode;
+        if (!entry.term) {
+          while (codelen < 32 && x < this.mincode[codelen]) codelen++;
+          maxcode = this.maxcode[codelen];
+        }
+        if (codelen === 0 || codelen > bitsLeft) break;
+        const r = ((maxcode - x) >>> (32 - codelen)) >>> 0;
+        bitPos += codelen;
+        bitsLeft -= codelen;
+        if (r >= this.dictionary.length) break;
+        let [slice, flag] = this.dictionary[r];
+        if (flag === 0) {
+          slice = this.unpack(slice, depth + 1);
+          this.dictionary[r] = [slice, 1];
+        }
+        chunks.push(slice);
+        totalLen += slice.length;
+      }
+      const out = new Uint8Array(totalLen);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      return out;
+    }
+  }
+
+  function readVwiForwardClient(buf, pos) {
+    let val = 0;
+    while (pos < buf.length) {
+      const b = buf[pos++];
+      val = (val << 7) | (b & 0x7f);
+      if ((b & 0x80) !== 0) break;
+    }
+    return { val, nextPos: pos };
+  }
+
+  function parseKf8IndxClient(getRec, indxStartIdx) {
+    const hdr = getRec(indxStartIdx);
+    if (!hdr || hdr.length < 192 || readAsciiClient(hdr, 0, 4) !== 'INDX') return null;
+    const hv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
+    const headerLen = hv.getUint32(4, false);
+    const idxCount = hv.getUint32(20, false);
+    const encCode = hv.getUint32(24, false);
+    const cncxCount = hv.getUint32(52, false);
+    const isUtf8 = encCode === 65001;
+
+    const cncxStart = indxStartIdx + 1 + idxCount;
+    const cncxRecs = [];
+    for (let i = 0; i < cncxCount; i++) cncxRecs.push(getRec(cncxStart + i));
+    const readCncxString = (offset) => {
+      let rem = offset;
+      for (const cRec of cncxRecs) {
+        if (rem < cRec.length) {
+          const { val: sLen, nextPos } = readVwiForwardClient(cRec, rem);
+          if (nextPos + sLen <= cRec.length) {
+            return decodeUint8Client(cRec.subarray(nextPos, nextPos + sLen), isUtf8);
+          }
+          return '';
+        }
+        rem -= cRec.length;
+      }
+      return '';
+    };
+
+    const tags = [];
+    let numCtrl = 0;
+    if (headerLen + 12 <= hdr.length && readAsciiClient(hdr, headerLen, headerLen + 4) === 'TAGX') {
+      const tagxLen = hv.getUint32(headerLen + 4, false);
+      numCtrl = hv.getUint32(headerLen + 8, false);
+      let p = headerLen + 12;
+      const tagxEnd = Math.min(hdr.length, headerLen + tagxLen);
+      while (p + 4 <= tagxEnd) {
+        tags.push({ tag: hdr[p], numValues: hdr[p + 1], bitmask: hdr[p + 2], eof: hdr[p + 3] });
+        p += 4;
+      }
+    }
+
+    const entries = [];
+    for (let r = 1; r <= idxCount; r++) {
+      const rec = getRec(indxStartIdx + r);
+      if (!rec || rec.length < 24 || readAsciiClient(rec, 0, 4) !== 'INDX') continue;
+      const rv = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
+      const idxtOff = rv.getUint32(16, false);
+      const numEnt = rv.getUint32(20, false);
+      if (idxtOff + 4 + numEnt * 2 > rec.length) continue;
+      const entryOffsets = [];
+      for (let e = 0; e < numEnt; e++) entryOffsets.push(rv.getUint16(idxtOff + 4 + e * 2, false));
+      entryOffsets.push(idxtOff);
+
+      for (let e = 0; e < numEnt; e++) {
+        let pos = entryOffsets[e];
+        const end = entryOffsets[e + 1];
+        if (pos >= end || pos >= rec.length) continue;
+        const keyLen = rec[pos++];
+        if (pos + keyLen > end) continue;
+        const key = decodeUint8Client(rec.subarray(pos, pos + keyLen), isUtf8);
+        pos += keyLen;
+        const tagValues = {};
+        if (numCtrl > 0 && pos + numCtrl <= end) {
+          const ctrlBytes = rec.subarray(pos, pos + numCtrl);
+          pos += numCtrl;
+          let ctrlIdx = 0;
+          const ptv = [];
+          for (const t of tags) {
+            if (t.eof === 0x01) {
+              ctrlIdx++;
+              continue;
+            }
+            if (ctrlIdx >= ctrlBytes.length) break;
+            const masked = ctrlBytes[ctrlIdx] & t.bitmask;
+            if (masked !== 0) {
+              let count = masked;
+              let shift = 0;
+              let mc = t.bitmask;
+              while (mc && (mc & 1) === 0) {
+                mc >>= 1;
+                shift++;
+              }
+              count >>= shift;
+              const isSingleBit = (t.bitmask & (t.bitmask - 1)) === 0;
+              let numVals = t.numValues;
+              let byteLen = null;
+              if (!isSingleBit && masked === t.bitmask) {
+                const vwi = readVwiForwardClient(rec, pos);
+                byteLen = vwi.val;
+                pos = vwi.nextPos;
+              } else if (!isSingleBit) {
+                numVals = count * t.numValues;
+              }
+              ptv.push({ tag: t.tag, numVals, byteLen });
+            }
+          }
+          for (const item of ptv) {
+            const vals = [];
+            if (item.byteLen !== null) {
+              const lim = Math.min(end, pos + item.byteLen);
+              while (pos < lim) {
+                const vwi = readVwiForwardClient(rec, pos);
+                vals.push(vwi.val);
+                pos = vwi.nextPos;
+              }
+            } else {
+              for (let k = 0; k < item.numVals && pos < end; k++) {
+                const vwi = readVwiForwardClient(rec, pos);
+                vals.push(vwi.val);
+                pos = vwi.nextPos;
+              }
+            }
+            tagValues[item.tag] = vals;
+          }
+        }
+        entries.push({ key, tags: tagValues });
+      }
+    }
+    return { entries, readCncxString };
+  }
+
+  function detectImageMimeClient(uint8) {
+    if (!uint8 || uint8.length < 4) return null;
+    if (uint8[0] === 0xff && uint8[1] === 0xd8 && uint8[2] === 0xff) return 'image/jpeg';
+    if (uint8[0] === 0x89 && uint8[1] === 0x50 && uint8[2] === 0x4e && uint8[3] === 0x47) return 'image/png';
+    if (uint8[0] === 0x47 && uint8[1] === 0x49 && uint8[2] === 0x46 && uint8[3] === 0x38) return 'image/gif';
+    if (uint8[0] === 0x42 && uint8[1] === 0x4d) return 'image/bmp';
+    if (uint8.length >= 12 && readAsciiClient(uint8, 0, 4) === 'RIFF' && readAsciiClient(uint8, 8, 12) === 'WEBP') {
+      return 'image/webp';
+    }
+    return null;
+  }
+
+  function readMobiHeaderClient(rec0, rawTitle) {
+    if (!rec0 || rec0.length < 16) return null;
+    const v = new DataView(rec0.buffer, rec0.byteOffset, rec0.byteLength);
+    const compression = v.getUint16(0, false);
+    const textRecordCount = v.getUint16(8, false);
+    const encryptionType = v.getUint16(12, false);
+    let textEncodingCode = 65001;
+    let title = rawTitle;
+    let author = '佚名';
+    let fileVersion = 0;
+    let mobiHeaderLen = 0;
+    let firstImageIndex = 0xffffffff;
+    let huffIndex = 0xffffffff;
+    let huffCount = 0;
+    let extraDataFlags = 0;
+    let fdstIndex = 0xffffffff;
+    let ncxIndex = 0xffffffff;
+    let fragIndex = 0xffffffff;
+    let skelIndex = 0xffffffff;
+    let kf8BoundaryRec = null;
+
+    if (rec0.length >= 132 && readAsciiClient(rec0, 16, 20) === 'MOBI') {
+      mobiHeaderLen = v.getUint32(20, false);
+      textEncodingCode = v.getUint32(28, false);
+      fileVersion = v.getUint32(36, false);
+      const fullNameOffset = v.getUint32(84, false);
+      const fullNameLen = v.getUint32(88, false);
+      if (rec0.length >= 120) {
+        firstImageIndex = v.getUint32(108, false);
+        huffIndex = v.getUint32(112, false);
+        huffCount = v.getUint32(116, false);
+      }
+      if (rec0.length >= 244 && mobiHeaderLen >= 228) {
+        extraDataFlags = v.getUint16(242, false);
+      }
+      if (fileVersion >= 8 && rec0.length >= 200) {
+        fdstIndex = v.getUint32(192, false);
+      }
+      if (fileVersion >= 8 && rec0.length >= 256 && mobiHeaderLen >= 240) {
+        ncxIndex = v.getUint32(244, false);
+        fragIndex = v.getUint32(248, false);
+        skelIndex = v.getUint32(252, false);
+      }
+      const isUtf8 = textEncodingCode === 65001;
+      if (fullNameOffset > 0 && fullNameLen > 0 && fullNameOffset + fullNameLen <= rec0.length) {
+        const extracted = decodeUint8Client(rec0.subarray(fullNameOffset, fullNameOffset + fullNameLen), isUtf8)
+          .replace(/\0/g, '')
+          .trim();
+        if (extracted) title = extracted;
+      }
+      const exthFlag = rec0.length >= 132 ? v.getUint32(128, false) : 0;
+      const exthOffset = 16 + mobiHeaderLen;
+      if ((exthFlag & 0x40) !== 0 && exthOffset + 12 <= rec0.length && readAsciiClient(rec0, exthOffset, exthOffset + 4) === 'EXTH') {
+        const exthCount = v.getUint32(exthOffset + 8, false);
+        let pos = exthOffset + 12;
+        for (let k = 0; k < exthCount && pos + 8 <= rec0.length; k++) {
+          const recType = v.getUint32(pos, false);
+          const recLen = v.getUint32(pos + 4, false);
+          if (recLen < 8 || pos + recLen > rec0.length) break;
+          const valBuf = rec0.subarray(pos + 8, pos + recLen);
+          if (recType === 100) {
+            const a = decodeUint8Client(valBuf, isUtf8).replace(/\0/g, '').trim();
+            if (a) author = a;
+          } else if (recType === 121 && valBuf.length >= 4) {
+            const val = new DataView(valBuf.buffer, valBuf.byteOffset, valBuf.byteLength).getUint32(0, false);
+            if (val !== 0xffffffff) kf8BoundaryRec = val;
+          } else if (recType === 503) {
+            const t = decodeUint8Client(valBuf, isUtf8).replace(/\0/g, '').trim();
+            if (t) title = t;
+          }
+          pos += recLen;
+        }
+      }
+    }
+
+    return {
+      compression,
+      textRecordCount,
+      encryptionType,
+      textEncodingCode,
+      fileVersion,
+      title,
+      author,
+      firstImageIndex,
+      huffIndex,
+      huffCount,
+      extraDataFlags,
+      fdstIndex,
+      ncxIndex,
+      fragIndex,
+      skelIndex,
+      kf8BoundaryRec
+    };
+  }
+
   function parseMobiClient(arrayBuffer, filename) {
     const view = new DataView(arrayBuffer);
     const uint8 = new Uint8Array(arrayBuffer);
     const rawTitle = filename.replace(/\.(mobi|azw3|azw)$/i, '');
+    const lowerFile = filename.toLowerCase();
+    const format = lowerFile.endsWith('.azw3') ? 'azw3' : 'mobi';
 
     if (arrayBuffer.byteLength < 78) {
-      return { ...parseTxtClient(decodeArrayBufferClient(arrayBuffer), filename), format: 'mobi' };
+      return { ...parseTxtClient(decodeArrayBufferClient(arrayBuffer), filename), format };
     }
 
     try {
       const numRecords = view.getUint16(76, false);
       if (numRecords === 0 || 78 + numRecords * 8 > arrayBuffer.byteLength) {
-        return { ...parseTxtClient(decodeArrayBufferClient(arrayBuffer), filename), format: 'mobi' };
+        return { ...parseTxtClient(decodeArrayBufferClient(arrayBuffer), filename), format };
       }
 
       const offsets = [];
@@ -1385,87 +1775,345 @@
       }
 
       const getRec = (idx) => {
+        if (idx < 0 || idx >= numRecords) return new Uint8Array(0);
         const s = offsets[idx];
         const e = idx + 1 < numRecords ? offsets[idx + 1] : arrayBuffer.byteLength;
         if (s >= arrayBuffer.byteLength || e <= s) return new Uint8Array(0);
         return uint8.subarray(s, Math.min(e, arrayBuffer.byteLength));
       };
 
-      const rec0 = getRec(0);
-      if (rec0.length < 16) {
-        return { ...parseTxtClient(decodeArrayBufferClient(arrayBuffer), filename), format: 'mobi' };
+      const primaryHdr = readMobiHeaderClient(getRec(0), rawTitle);
+      if (!primaryHdr) {
+        return { ...parseTxtClient(decodeArrayBufferClient(arrayBuffer), filename), format };
       }
 
-      const rec0View = new DataView(rec0.buffer, rec0.byteOffset, rec0.byteLength);
-      const compression = rec0View.getUint16(0, false);
-      const textRecordCount = rec0View.getUint16(8, false);
-      let extraDataFlags = 0;
-      if (rec0.length >= 244) {
-        extraDataFlags = rec0View.getUint16(242, false);
-      }
-
-      const trimTrailing = (buf) => {
-        if (!extraDataFlags || buf.length === 0) return buf;
-        let end = buf.length;
-        let flags = extraDataFlags >> 1;
-        while (flags > 0 && end > 0) {
-          if (flags & 1) {
-            let size = 0;
-            let shift = 0;
-            let pos = end - 1;
-            while (pos >= 0 && shift < 28) {
-              const b = buf[pos--];
-              size |= (b & 0x7f) << shift;
-              shift += 7;
-              if ((b & 0x80) !== 0) break;
-            }
-            if (size > 0 && size <= end) end -= size;
+      let activeHdr = primaryHdr;
+      let headerRecIdx = 0;
+      if (primaryHdr.fileVersion < 8) {
+        let candidateKf8Rec = null;
+        if (primaryHdr.kf8BoundaryRec !== null && primaryHdr.kf8BoundaryRec < numRecords) {
+          const bRec = getRec(primaryHdr.kf8BoundaryRec);
+          if (readAsciiClient(bRec, 0, 8) === 'BOUNDARY') {
+            candidateKf8Rec = primaryHdr.kf8BoundaryRec + 1;
+          } else if (readAsciiClient(bRec, 16, 20) === 'MOBI') {
+            candidateKf8Rec = primaryHdr.kf8BoundaryRec;
           }
-          flags >>= 1;
         }
-        if ((extraDataFlags & 1) !== 0 && end > 0) {
-          const overlap = (buf[end - 1] & 0x03) + 1;
-          if (overlap <= end) end -= overlap;
+        if (candidateKf8Rec === null) {
+          for (let r = 1; r < numRecords - 1; r++) {
+            const rec = getRec(r);
+            if (rec.length === 8 && readAsciiClient(rec, 0, 8) === 'BOUNDARY') {
+              candidateKf8Rec = r + 1;
+              break;
+            }
+          }
         }
-        return buf.subarray(0, end);
+        if (candidateKf8Rec !== null && candidateKf8Rec < numRecords) {
+          const kf8Hdr = readMobiHeaderClient(getRec(candidateKf8Rec), primaryHdr.title);
+          if (kf8Hdr && kf8Hdr.fileVersion >= 8) {
+            activeHdr = kf8Hdr;
+            headerRecIdx = candidateKf8Rec;
+          }
+        }
+      }
+
+      const title = activeHdr.title || primaryHdr.title || rawTitle;
+      const author = activeHdr.author !== '佚名' ? activeHdr.author : primaryHdr.author;
+
+      if (activeHdr.encryptionType !== 0) {
+        const msg = `此 ${format.toUpperCase()} 檔案受 Kindle DRM 加密保護，無法直接解密閱讀。請先使用 Calibre / DeDRM 解除保護後再匯入。`;
+        return {
+          title,
+          originalTitle: title,
+          author,
+          format,
+          totalChapters: 1,
+          totalWords: msg.length,
+          chapters: [{ index: 0, title: '檔案受 DRM 加密保護', content: msg, blocks: [{ type: 'paragraph', text: msg }], wordCount: msg.length }]
+        };
+      }
+
+      const resolveMagic = (rawIdx, magic) => {
+        if (rawIdx === undefined || rawIdx === null || rawIdx === 0xffffffff) return 0xffffffff;
+        if (headerRecIdx > 0 && rawIdx + headerRecIdx < numRecords) {
+          const shifted = getRec(rawIdx + headerRecIdx);
+          if (!magic || readAsciiClient(shifted, 0, magic.length) === magic) return rawIdx + headerRecIdx;
+        }
+        if (rawIdx < numRecords) {
+          const direct = getRec(rawIdx);
+          if (!magic || readAsciiClient(direct, 0, magic.length) === magic) return rawIdx;
+        }
+        return 0xffffffff;
       };
 
-      const maxRec = Math.min(numRecords - 1, textRecordCount || numRecords - 1);
+      let huffReader = null;
+      if (activeHdr.compression === 17480) {
+        const huffStart = resolveMagic(activeHdr.huffIndex, 'HUFF');
+        if (huffStart !== 0xffffffff) {
+          huffReader = new HuffCdicClient();
+          huffReader.loadHuff(getRec(huffStart));
+          const totalDictRecs = Math.max(1, activeHdr.huffCount || 2);
+          for (let k = 1; k < totalDictRecs && huffStart + k < numRecords; k++) {
+            huffReader.loadCdic(getRec(huffStart + k));
+          }
+        }
+      }
+
+      const firstTextRec = headerRecIdx + 1;
+      const textRecCount = activeHdr.textRecordCount || Math.max(0, numRecords - firstTextRec);
+      const maxRec = Math.min(numRecords - 1, headerRecIdx + textRecCount);
       const chunks = [];
       let totalLen = 0;
-      for (let r = 1; r <= maxRec; r++) {
-        let rec = trimTrailing(getRec(r));
+      for (let r = firstTextRec; r <= maxRec; r++) {
+        let rec = trimMobiTrailingClient(getRec(r), activeHdr.extraDataFlags);
         if (!rec.length) continue;
-        const dec = compression === 2 ? decompressPalmDocClient(rec) : rec;
+        const dec =
+          activeHdr.compression === 2
+            ? decompressPalmDocClient(rec)
+            : activeHdr.compression === 17480 && huffReader && huffReader.initialized
+            ? huffReader.unpack(rec)
+            : rec;
         chunks.push(dec);
         totalLen += dec.length;
       }
 
       const merged = new Uint8Array(totalLen);
-      let offset = 0;
+      let mOff = 0;
       for (const ch of chunks) {
-        merged.set(ch, offset);
-        offset += ch.length;
+        merged.set(ch, mOff);
+        mOff += ch.length;
       }
 
-      const decodedHtml = decodeArrayBufferClient(merged.buffer);
-      const doc = new DOMParser().parseFromString(
-        decodedHtml
-          .replace(/<mbp:pagebreak\s*\/?>/gi, '\n\n')
-          .replace(/<\s*br\s*\/?>/gi, '\n')
-          .replace(/<\/\s*(p|div|h[1-6]|li|blockquote|tr)\s*>/gi, '\n'),
-        'text/html'
-      );
-      doc.querySelectorAll('script, style').forEach((s) => s.remove());
-      const cleanText = doc.body ? doc.body.textContent : decodedHtml.replace(/<[^>]+>/g, '');
+      let rawMl = merged;
+      const fdstIdx = resolveMagic(activeHdr.fdstIndex, 'FDST');
+      if (fdstIdx !== 0xffffffff) {
+        const fdst = getRec(fdstIdx);
+        if (fdst.length >= 20 && readAsciiClient(fdst, 0, 4) === 'FDST') {
+          const fv = new DataView(fdst.buffer, fdst.byteOffset, fdst.byteLength);
+          const secStart = fv.getUint32(4, false);
+          const numFlows = fv.getUint32(8, false);
+          if (numFlows >= 1 && secStart + 8 <= fdst.length) {
+            const f0Start = fv.getUint32(secStart, false);
+            const f0End = fv.getUint32(secStart + 4, false);
+            if (f0End > f0Start && f0Start < rawMl.length) {
+              rawMl = rawMl.subarray(f0Start, Math.min(rawMl.length, f0End));
+            }
+          }
+        }
+      }
 
-      const parsed = parseTxtClient(cleanText, `${rawTitle}.txt`);
+      const imgBases = [];
+      if (activeHdr.firstImageIndex !== 0xffffffff) {
+        if (headerRecIdx > 0 && activeHdr.firstImageIndex + headerRecIdx < numRecords) {
+          imgBases.push(activeHdr.firstImageIndex + headerRecIdx);
+        }
+        if (activeHdr.firstImageIndex < numRecords) imgBases.push(activeHdr.firstImageIndex);
+      }
+      if (primaryHdr.firstImageIndex !== 0xffffffff && primaryHdr.firstImageIndex < numRecords && !imgBases.includes(primaryHdr.firstImageIndex)) {
+        imgBases.push(primaryHdr.firstImageIndex);
+      }
+      const imgUrlCache = new Map();
+      const resolveClientImg = (srcAttr, recAttr) => {
+        let zeroOffset = -1;
+        if (recAttr && /^\d+$/.test(String(recAttr).trim())) zeroOffset = parseInt(String(recAttr).trim(), 10) - 1;
+        else if (srcAttr) {
+          const m = String(srcAttr).match(/kindle:embed:([0-9a-zA-Z]+)/i);
+          if (m) zeroOffset = parseInt(m[1], 32) - 1;
+        }
+        if (zeroOffset < 0) return '';
+        for (const base of imgBases) {
+          const rIdx = base + zeroOffset;
+          if (rIdx > 0 && rIdx < numRecords) {
+            if (imgUrlCache.has(rIdx)) return imgUrlCache.get(rIdx);
+            const recBytes = getRec(rIdx);
+            const mime = detectImageMimeClient(recBytes);
+            if (mime) {
+              const url = URL.createObjectURL(new Blob([recBytes], { type: mime }));
+              imgUrlCache.set(rIdx, url);
+              return url;
+            }
+          }
+        }
+        return '';
+      };
+
+      const isUtf8 = activeHdr.textEncodingCode === 65001;
+      const chapters = [];
+
+      const pushSegmentClient = (segHtml, hintTitle = '') => {
+        const prepped = String(segHtml || '')
+          .replace(/<mbp:pagebreak\s*\/?>/gi, '\n')
+          .replace(/<\s*br\s*\/?>/gi, '\n');
+        const doc = new DOMParser().parseFromString(prepped, 'text/html');
+        doc.querySelectorAll('script, style, link, meta, noscript, title').forEach((n) => n.remove());
+
+        let chTitle = hintTitle || '';
+        if (!chTitle) {
+          const hEl = doc.querySelector('h1, h2, h3');
+          if (hEl) chTitle = hEl.textContent.replace(/\s+/g, ' ').trim();
+        }
+        const blocks = [];
+        const root = doc.body || doc.documentElement;
+        if (root) {
+          root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, div, li, blockquote, img').forEach((el) => {
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'img') {
+              const src = resolveClientImg(el.getAttribute('src') || '', el.getAttribute('recindex') || '');
+              if (src) blocks.push({ type: 'image', src, alt: el.getAttribute('alt') || '' });
+              return;
+            }
+            if (tag === 'div' && el.querySelector('p, div, h1, h2, h3, h4, h5, h6, blockquote, ul, ol')) return;
+            const isHeading = /^h[1-6]$/.test(tag);
+            (el.textContent || '')
+              .split(/\n+/)
+              .map((s) => s.replace(/\s+/g, ' ').trim())
+              .filter(Boolean)
+              .forEach((line) => blocks.push({ type: isHeading ? 'heading' : 'paragraph', text: line }));
+          });
+        }
+        const content = blocks.filter((b) => b.text).map((b) => b.text).join('\n\n');
+        const wordCount = content.replace(/\s+/g, '').length;
+        if (wordCount === 0 && blocks.length === 0) return;
+
+        if (wordCount > 25000 && chapters.length === 0 && !hintTitle) {
+          const subParsed = parseTxtClient(content, `${title}.txt`);
+          if (subParsed.chapters.length > 1) {
+            subParsed.chapters.forEach((sub) => {
+              chapters.push({
+                index: chapters.length,
+                title: sub.title,
+                content: sub.content,
+                blocks: sub.content.split(/\n+/).map((s) => s.trim()).filter(Boolean).map((t) => ({ type: 'paragraph', text: t })),
+                wordCount: sub.wordCount
+              });
+            });
+            return;
+          }
+        }
+        chapters.push({
+          index: chapters.length,
+          title: chTitle || `第 ${chapters.length + 1} 節`,
+          content,
+          blocks,
+          wordCount
+        });
+      };
+
+      // Assemble KF8 SKEL + FRAG sections when present
+      let usedKf8Sections = false;
+      const skelIdx = resolveMagic(activeHdr.skelIndex, 'INDX');
+      const fragIdx = resolveMagic(activeHdr.fragIndex, 'INDX');
+      const ncxIdx = resolveMagic(activeHdr.ncxIndex, 'INDX');
+      if (activeHdr.fileVersion >= 8 && skelIdx !== 0xffffffff && fragIdx !== 0xffffffff) {
+        const skel = parseKf8IndxClient(getRec, skelIdx);
+        const frag = parseKf8IndxClient(getRec, fragIdx);
+        if (skel && frag && skel.entries.length > 0 && frag.entries.length > 0) {
+          const ncxTitleByFileNum = new Map();
+          const ncxTitleByPos = new Map();
+          if (ncxIdx !== 0xffffffff) {
+            const ncx = parseKf8IndxClient(getRec, ncxIdx);
+            if (ncx) {
+              for (const ent of ncx.entries) {
+                const pos = ent.tags[1]?.[0];
+                const cncxOff = ent.tags[3]?.[0];
+                const fileNum = ent.tags[6]?.[0];
+                if (cncxOff !== undefined) {
+                  const lbl = ncx.readCncxString(cncxOff).replace(/\s+/g, ' ').trim();
+                  if (lbl) {
+                    if (fileNum !== undefined && !ncxTitleByFileNum.has(fileNum)) ncxTitleByFileNum.set(fileNum, lbl);
+                    if (pos !== undefined && !ncxTitleByPos.has(pos)) ncxTitleByPos.set(pos, lbl);
+                  }
+                }
+              }
+            }
+          }
+          const assembledSections = [];
+          let fCur = 0;
+          let totalSecLen = 0;
+          for (let sIdx = 0; sIdx < skel.entries.length; sIdx++) {
+            const sEnt = skel.entries[sIdx];
+            const fragCount = sEnt.tags[1]?.[0] || 0;
+            const sStart = sEnt.tags[6]?.[0];
+            const sLen = sEnt.tags[6]?.[1];
+            if (sStart === undefined || sLen === undefined) continue;
+            const sBuf = rawMl.subarray(sStart, Math.min(rawMl.length, sStart + sLen));
+            const fileFrags = frag.entries.slice(fCur, fCur + fragCount);
+            fCur += fragCount;
+            const pieces = fileFrags
+              .map((f) => {
+                const insertPos = parseInt(f.key, 10) || 0;
+                const fStart = f.tags[6]?.[0];
+                const fLen = f.tags[6]?.[1];
+                const fRaw = fStart !== undefined && fLen !== undefined ? rawMl.subarray(fStart, Math.min(rawMl.length, fStart + fLen)) : new Uint8Array(0);
+                return { insertPos, fStart: fStart || 0, fRaw, cncxOff: f.tags[2]?.[0] };
+              })
+              .sort((a, b) => a.insertPos - b.insertPos);
+
+            let assembled = sBuf;
+            let delta = 0;
+            let sTitle = ncxTitleByFileNum.get(sIdx) || ncxTitleByPos.get(sStart) || '';
+            for (const p of pieces) {
+              if (!sTitle && p.cncxOff !== undefined) {
+                const m = frag.readCncxString(p.cncxOff).replace(/\s+/g, ' ').trim();
+                if (m) sTitle = m;
+              }
+              if (!sTitle) sTitle = ncxTitleByPos.get(p.insertPos) || ncxTitleByPos.get(p.fStart) || '';
+              const basePos = p.insertPos >= sStart ? p.insertPos - sStart : p.insertPos;
+              const insAt = basePos <= sBuf.length ? Math.max(0, Math.min(assembled.length, basePos + delta)) : Math.max(0, Math.min(assembled.length, basePos));
+              const nextBuf = new Uint8Array(assembled.length + p.fRaw.length);
+              nextBuf.set(assembled.subarray(0, insAt), 0);
+              nextBuf.set(p.fRaw, insAt);
+              nextBuf.set(assembled.subarray(insAt), insAt + p.fRaw.length);
+              assembled = nextBuf;
+              delta += p.fRaw.length;
+            }
+            const html = decodeUint8Client(assembled, isUtf8);
+            totalSecLen += html.length;
+            assembledSections.push({ title: sTitle, html });
+          }
+          if (assembledSections.length > 0 && totalSecLen >= rawMl.length * 0.25) {
+            usedKf8Sections = true;
+            assembledSections.forEach((sec) => pushSegmentClient(sec.html, sec.title));
+          }
+        }
+      }
+
+      if (!usedKf8Sections || chapters.length === 0) {
+        let htmlOrText = decodeUint8Client(rawMl, isUtf8);
+        const lastHtmlEnd = htmlOrText.toLowerCase().lastIndexOf('</html>');
+        if (lastHtmlEnd > 200 && htmlOrText.length - (lastHtmlEnd + 7) > 64) {
+          htmlOrText = htmlOrText.slice(0, lastHtmlEnd + 7);
+        }
+        let segments = htmlOrText.split(/<mbp:pagebreak\s*\/?>/i);
+        if (segments.length <= 1) {
+          const byDoc = htmlOrText.split(/(?=<html[\s>])/i).filter((s) => s.trim().length > 0);
+          if (byDoc.length >= 2) segments = byDoc;
+        }
+        if (segments.length >= 2) {
+          segments.forEach((s) => pushSegmentClient(s, ''));
+        } else {
+          const byHeading = htmlOrText.split(/(?=<h[12][\s>])/i).filter((s) => s.trim().length > 0);
+          if (byHeading.length >= 2) byHeading.forEach((s) => pushSegmentClient(s, ''));
+          else pushSegmentClient(htmlOrText, '');
+        }
+      }
+
+      if (chapters.length === 0) {
+        const parsed = parseTxtClient(decodeUint8Client(rawMl, isUtf8), `${title}.txt`);
+        return { ...parsed, title, originalTitle: title, author, format };
+      }
+
       return {
-        ...parsed,
-        format: 'mobi'
+        title,
+        originalTitle: title,
+        author,
+        format,
+        totalChapters: chapters.length,
+        totalWords: chapters.reduce((acc, c) => acc + c.wordCount, 0),
+        chapters
       };
     } catch (_) {
-      return { ...parseTxtClient(decodeArrayBufferClient(arrayBuffer), filename), format: 'mobi' };
+      return { ...parseTxtClient(decodeArrayBufferClient(arrayBuffer), filename), format };
     }
   }
 
@@ -2507,7 +3155,9 @@
         ? 'cbz'
         : lowerName.endsWith('.pdf')
         ? 'pdf'
-        : lowerName.endsWith('.mobi') || lowerName.endsWith('.azw3') || lowerName.endsWith('.azw')
+        : lowerName.endsWith('.azw3')
+        ? 'azw3'
+        : lowerName.endsWith('.mobi') || lowerName.endsWith('.azw')
         ? 'mobi'
         : 'txt';
       const rawTitle = baseName.replace(/\.(txt|epub|pdf|mobi|azw3|azw|cbz)$/i, '');
@@ -7891,9 +8541,9 @@
             ? 'cbz'
             : lowerFileName.endsWith('.pdf')
             ? 'pdf'
-            : lowerFileName.endsWith('.mobi') ||
-              lowerFileName.endsWith('.azw3') ||
-              lowerFileName.endsWith('.azw')
+            : lowerFileName.endsWith('.azw3')
+            ? 'azw3'
+            : lowerFileName.endsWith('.mobi') || lowerFileName.endsWith('.azw')
             ? 'mobi'
             : 'txt';
           let parsed;
@@ -7903,7 +8553,7 @@
             parsed = await parseCbzClient(arrayBuffer, file.name);
           } else if (ext === 'pdf') {
             parsed = await parsePdfClient(arrayBuffer, file.name);
-          } else if (ext === 'mobi') {
+          } else if (ext === 'mobi' || ext === 'azw3') {
             parsed = parseMobiClient(arrayBuffer, file.name);
           } else {
             parsed = parseTxtClient(decodeArrayBufferClient(arrayBuffer), file.name);

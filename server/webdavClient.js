@@ -126,7 +126,7 @@ async function listWebdavNovels(config, subPath = '/', currentDepth = 0, maxDept
       relativePath: relFromSub.replace(/^\/+/, ''),
       filename: baseName,
       folder: folderCategory,
-      format: ext.slice(1),
+      format: ext === '.azw' ? 'mobi' : ext.slice(1),
       size: parseInt(sizeText, 10) || 0,
       mtime: lastModText ? new Date(lastModText).toISOString() : new Date().toISOString()
     });

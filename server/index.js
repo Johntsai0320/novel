@@ -12,6 +12,7 @@ const {
   parsePdfBuffer,
   parseCbzBuffer,
   getEpubAsset,
+  getMobiAsset,
   getZipAsset
 } = require('./parsers');
 const {
@@ -214,7 +215,7 @@ function buildLocalBookItem(baseDir, fullPath, entryName) {
   const dirName = path.dirname(relPath);
   const folder = dirName === '.' ? '未分類書庫' : dirName;
   const rawFormat = ext.slice(1);
-  const normalizedFormat = rawFormat === 'azw' || rawFormat === 'azw3' ? 'mobi' : rawFormat;
+  const normalizedFormat = rawFormat === 'azw' ? 'mobi' : rawFormat;
   return {
     source: 'local',
     fullPath,
@@ -351,13 +352,13 @@ async function getParsedBook(bookId, customWebdavHeader = null) {
   } else if (ext === '.pdf') {
     parsed = await parsePdfBuffer(buffer, path.basename(relativePath), bookId);
   } else if (ext === '.mobi' || ext === '.azw3' || ext === '.azw') {
-    parsed = parseMobiBuffer(buffer, path.basename(relativePath));
+    parsed = parseMobiBuffer(buffer, path.basename(relativePath), bookId);
   } else {
     parsed = parseTxtBuffer(buffer, path.basename(relativePath));
   }
 
   setCache(parsedBookCache, mtimeKey, parsed);
-  if (ext === '.epub' || ext === '.pdf' || ext === '.cbz') {
+  if (ext === '.epub' || ext === '.pdf' || ext === '.cbz' || ext === '.mobi' || ext === '.azw3' || ext === '.azw') {
     setCache(rawBufferCache, mtimeKey, buffer, 8);
   }
 
@@ -407,16 +408,25 @@ function loadDiskIndexCache() {
     if (!fs.existsSync(INDEX_CACHE_FILE)) return false;
     const raw = JSON.parse(fs.readFileSync(INDEX_CACHE_FILE, 'utf8'));
     if (raw && raw.novelsDir === NOVELS_DIR && Array.isArray(raw.items)) {
-      cachedNovelsIndex = raw.items.map((item) => ({
-        ...item,
-        fullPath: path.join(NOVELS_DIR, item.relativePath),
-        _id: item._id || encodeBookId('local', item.relativePath),
-        _autoPubStatus:
-          item._autoPubStatus !== undefined
-            ? item._autoPubStatus
-            : inferAutoPubStatus(item.folder, item.filename),
-        searchKey: item.searchKey || `${item.filename} ${item.folder} ${item.relativePath}`.toLowerCase()
-      }));
+      cachedNovelsIndex = raw.items.map((item) => {
+        const lowerFile = String(item.filename || '').toLowerCase();
+        const normalizedFmt = lowerFile.endsWith('.azw3')
+          ? 'azw3'
+          : lowerFile.endsWith('.azw')
+          ? 'mobi'
+          : item.format;
+        return {
+          ...item,
+          format: normalizedFmt,
+          fullPath: path.join(NOVELS_DIR, item.relativePath),
+          _id: item._id || encodeBookId('local', item.relativePath),
+          _autoPubStatus:
+            item._autoPubStatus !== undefined
+              ? item._autoPubStatus
+              : inferAutoPubStatus(item.folder, item.filename),
+          searchKey: item.searchKey || `${item.filename} ${item.folder} ${item.relativePath}`.toLowerCase()
+        };
+      });
       lastScanTime = raw.scannedAt || 0;
       console.log(`[Cache] Loaded ${cachedNovelsIndex.length} novels from disk index cache.`);
       return true;
@@ -822,7 +832,9 @@ app.get('/api/books/:id/asset/*assetPath', async (req, res) => {
       return res.status(404).end();
     }
 
-    const asset = (getZipAsset || getEpubAsset)(buffer, assetPath);
+    const asset = assetPath.startsWith('mobi-img/')
+      ? getMobiAsset(buffer, assetPath)
+      : (getZipAsset || getEpubAsset)(buffer, assetPath);
     if (!asset) {
       return res.status(404).end();
     }

@@ -78,7 +78,7 @@
             type="button"
             id="upload-book-btn"
             class="btn"
-            title="上傳 .epub、.txt、.pdf、.mobi 或 .cbz 漫畫檔案至 NAS 書庫"
+            title="上傳 .epub、.txt、.pdf、.mobi、.azw3 或 .cbz 漫畫檔案至 NAS 書庫"
           >
             <span>📤 上傳書籍/漫畫</span>
           </button>
@@ -187,12 +187,13 @@
 
         <div class="filter-right">
           <select id="format-filter" class="select-control" aria-label="檔案格式篩選">
-            <option value="ALL">所有格式 (EPUB / TXT / PDF / MOBI / CBZ)</option>
+            <option value="ALL">所有格式 (EPUB / TXT / PDF / MOBI / AZW3 / CBZ)</option>
             <option value="cbz">僅顯示 CBZ (漫畫)</option>
             <option value="epub">僅顯示 EPUB</option>
             <option value="txt">僅顯示 TXT</option>
             <option value="pdf">僅顯示 PDF</option>
-            <option value="mobi">僅顯示 MOBI / AZW3</option>
+            <option value="mobi">僅顯示 MOBI</option>
+            <option value="azw3">僅顯示 AZW3</option>
           </select>
 
           <select id="sort-select" class="select-control" aria-label="排序方式">
@@ -960,11 +961,11 @@
   </div>
 
   <!-- ====================================================================
-       MODAL: 上傳書籍與漫畫 (.epub / .txt / .pdf / .mobi / .cbz) 至 NAS 書庫
+       MODAL: 上傳書籍與漫畫 (.epub / .txt / .pdf / .mobi / .azw3 / .cbz) 至 NAS 書庫
        ==================================================================== -->
   <div id="upload-modal" class="modal-dialog" role="dialog" aria-labelledby="upload-modal-title">
     <div class="modal-header">
-      <h2 id="upload-modal-title">📤 新增書籍 / 漫畫至書庫 (.epub / .txt / .pdf / .mobi / .cbz)</h2>
+      <h2 id="upload-modal-title">📤 新增書籍 / 漫畫至書庫 (.epub / .txt / .pdf / .mobi / .azw3 / .cbz)</h2>
       <button type="button" id="close-upload-modal-btn" class="btn" style="padding: 0.25rem 0.6rem;">✕</button>
     </div>
 

@@ -755,31 +755,631 @@ function decompressPalmDocRecord(buf) {
 }
 
 /**
- * Parse a .mobi or .azw3 buffer into metadata and chapters.
- * Supports PalmDOC uncompressed (1) and LZ77 compressed (2) records, UTF-8 / GB18030 / CP1252,
- * EXTH metadata records, and HTML / chapter splitting.
+ * Strip trailing multibyte overlap / extra data entries from MOBI / AZW3 text records
  */
-function parseMobiBuffer(buffer, filename = '未命名小說.mobi') {
+function trimMobiTrailingEntries(recBuf, extraDataFlags) {
+  if (!extraDataFlags || !recBuf || recBuf.length === 0) return recBuf;
+  let end = recBuf.length;
+  let flags = extraDataFlags >> 1;
+  while (flags > 0 && end > 0) {
+    if (flags & 1) {
+      let size = 0;
+      let shift = 0;
+      let pos = end - 1;
+      while (pos >= 0 && shift < 28) {
+        const b = recBuf[pos--];
+        size |= (b & 0x7f) << shift;
+        shift += 7;
+        if ((b & 0x80) !== 0) break;
+      }
+      if (size > 0 && size <= end) {
+        end -= size;
+      }
+    }
+    flags >>= 1;
+  }
+  if ((extraDataFlags & 1) !== 0 && end > 0) {
+    const overlap = (recBuf[end - 1] & 0x03) + 1;
+    if (overlap <= end) end -= overlap;
+  }
+  return recBuf.subarray(0, end);
+}
+
+/**
+ * HUFF/CDIC Huffman Dictionary Decompressor (MOBI / AZW3 compression = 17480)
+ */
+class HuffCdicDecompressor {
+  constructor() {
+    this.dict1 = new Array(256);
+    this.mincode = new Array(33).fill(0);
+    this.maxcode = new Array(33).fill(0);
+    this.dictionary = [];
+    this.initialized = false;
+  }
+
+  loadHuff(huffBuf) {
+    if (!huffBuf || huffBuf.length < 24 || huffBuf.subarray(0, 4).toString('ascii') !== 'HUFF') {
+      throw new Error('Invalid HUFF record');
+    }
+    const t1Off = huffBuf.readUInt32BE(8);
+    const t2Off = huffBuf.readUInt32BE(12);
+    if (t1Off + 256 * 4 > huffBuf.length || t2Off + 64 * 4 > huffBuf.length) {
+      throw new Error('HUFF table out of bounds');
+    }
+    for (let i = 0; i < 256; i++) {
+      const v = huffBuf.readUInt32BE(t1Off + i * 4);
+      const codelen = v & 0x1f;
+      const term = (v & 0x80) !== 0;
+      let maxcode = v >>> 8;
+      if (codelen > 0) {
+        maxcode = Math.min(0xffffffff, (maxcode + 1) * 2 ** (32 - codelen) - 1) >>> 0;
+      } else {
+        maxcode = 0xffffffff;
+      }
+      this.dict1[i] = { codelen, term, maxcode };
+    }
+    this.mincode[0] = 0;
+    this.maxcode[0] = 0xffffffff;
+    for (let i = 1; i <= 32; i++) {
+      const minVal = huffBuf.readUInt32BE(t2Off + (i - 1) * 8);
+      const maxVal = huffBuf.readUInt32BE(t2Off + (i - 1) * 8 + 4);
+      const mult = 2 ** (32 - i);
+      this.mincode[i] = Math.min(0xffffffff, minVal * mult) >>> 0;
+      this.maxcode[i] = Math.min(0xffffffff, (maxVal + 1) * mult - 1) >>> 0;
+    }
+    this.initialized = true;
+  }
+
+  loadCdic(cdicBuf) {
+    if (!cdicBuf || cdicBuf.length < 16 || cdicBuf.subarray(0, 4).toString('ascii') !== 'CDIC') {
+      return;
+    }
+    const phrases = cdicBuf.readUInt32BE(8);
+    const bits = cdicBuf.readUInt32BE(12);
+    const n = Math.min(1 << bits, Math.max(0, phrases - this.dictionary.length));
+    for (let i = 0; i < n; i++) {
+      if (16 + i * 2 + 2 > cdicBuf.length) break;
+      const off = cdicBuf.readUInt16BE(16 + i * 2);
+      const absOff = 16 + off;
+      if (absOff + 2 > cdicBuf.length) {
+        this.dictionary.push([Buffer.alloc(0), 1]);
+        continue;
+      }
+      const lenField = cdicBuf.readUInt16BE(absOff);
+      const flag = (lenField & 0x8000) !== 0 ? 1 : 0;
+      const sliceLen = lenField & 0x7fff;
+      const slice = cdicBuf.subarray(absOff + 2, Math.min(cdicBuf.length, absOff + 2 + sliceLen));
+      this.dictionary.push([slice, flag]);
+    }
+  }
+
+  unpack(data, depth = 0) {
+    if (!this.initialized || !data || data.length === 0) return data || Buffer.alloc(0);
+    if (depth > 32) return Buffer.alloc(0);
+
+    let bitsLeft = data.length * 8;
+    let bitPos = 0;
+    const outChunks = [];
+    const padded = Buffer.concat([data, Buffer.alloc(8)]);
+
+    const read32 = (posBits) => {
+      const byteIdx = posBits >>> 3;
+      const bitShift = posBits & 7;
+      const hi =
+        ((padded[byteIdx] << 24) |
+          (padded[byteIdx + 1] << 16) |
+          (padded[byteIdx + 2] << 8) |
+          padded[byteIdx + 3]) >>>
+        0;
+      if (bitShift === 0) return hi;
+      return ((hi << bitShift) | (padded[byteIdx + 4] >>> (8 - bitShift))) >>> 0;
+    };
+
+    while (bitsLeft > 0) {
+      const x = read32(bitPos);
+      const entry = this.dict1[x >>> 24];
+      let codelen = entry.codelen;
+      let maxcode = entry.maxcode;
+      if (!entry.term) {
+        while (codelen < 32 && x < this.mincode[codelen]) {
+          codelen++;
+        }
+        maxcode = this.maxcode[codelen];
+      }
+      if (codelen === 0 || codelen > bitsLeft) break;
+
+      const r = ((maxcode - x) >>> (32 - codelen)) >>> 0;
+      bitPos += codelen;
+      bitsLeft -= codelen;
+
+      if (r >= this.dictionary.length) break;
+      let [slice, flag] = this.dictionary[r];
+      if (flag === 0) {
+        slice = this.unpack(slice, depth + 1);
+        this.dictionary[r] = [slice, 1];
+      }
+      outChunks.push(slice);
+    }
+
+    return Buffer.concat(outChunks);
+  }
+}
+
+function readVwiForward(buf, pos) {
+  let val = 0;
+  while (pos < buf.length) {
+    const b = buf[pos++];
+    val = (val << 7) | (b & 0x7f);
+    if ((b & 0x80) !== 0) break;
+  }
+  return { val, nextPos: pos };
+}
+
+function parseKf8Indx(getRecord, indxStartIdx) {
+  const headerRec = getRecord(indxStartIdx);
+  if (!headerRec || headerRec.length < 192 || headerRec.subarray(0, 4).toString('ascii') !== 'INDX') {
+    return null;
+  }
+  const headerLen = headerRec.readUInt32BE(4);
+  const idxCount = headerRec.readUInt32BE(20);
+  const encodingCode = headerRec.readUInt32BE(24);
+  const cncxCount = headerRec.readUInt32BE(52);
+  const encName = encodingCode === 65001 ? 'utf8' : 'latin1';
+
+  const cncxStart = indxStartIdx + 1 + idxCount;
+  const cncxRecords = [];
+  for (let i = 0; i < cncxCount; i++) {
+    cncxRecords.push(getRecord(cncxStart + i));
+  }
+
+  const readCncxString = (offset) => {
+    let rem = offset;
+    for (const cRec of cncxRecords) {
+      if (rem < cRec.length) {
+        const { val: strLen, nextPos } = readVwiForward(cRec, rem);
+        if (nextPos + strLen <= cRec.length) {
+          return iconv.decode(cRec.subarray(nextPos, nextPos + strLen), encName);
+        }
+        return '';
+      }
+      rem -= cRec.length;
+    }
+    return '';
+  };
+
+  const tags = [];
+  let numControlBytes = 0;
+  if (
+    headerLen + 12 <= headerRec.length &&
+    headerRec.subarray(headerLen, headerLen + 4).toString('ascii') === 'TAGX'
+  ) {
+    const tagxLen = headerRec.readUInt32BE(headerLen + 4);
+    numControlBytes = headerRec.readUInt32BE(headerLen + 8);
+    let p = headerLen + 12;
+    const tagxEnd = Math.min(headerRec.length, headerLen + tagxLen);
+    while (p + 4 <= tagxEnd) {
+      tags.push({
+        tag: headerRec[p],
+        numValues: headerRec[p + 1],
+        bitmask: headerRec[p + 2],
+        eof: headerRec[p + 3]
+      });
+      p += 4;
+    }
+  }
+
+  const entries = [];
+  for (let r = 1; r <= idxCount; r++) {
+    const rec = getRecord(indxStartIdx + r);
+    if (!rec || rec.length < 24 || rec.subarray(0, 4).toString('ascii') !== 'INDX') continue;
+    const idxtOff = rec.readUInt32BE(16);
+    const numEnt = rec.readUInt32BE(20);
+    if (idxtOff + 4 + numEnt * 2 > rec.length) continue;
+
+    const entryOffsets = [];
+    for (let e = 0; e < numEnt; e++) {
+      entryOffsets.push(rec.readUInt16BE(idxtOff + 4 + e * 2));
+    }
+    entryOffsets.push(idxtOff);
+
+    for (let e = 0; e < numEnt; e++) {
+      let pos = entryOffsets[e];
+      const end = entryOffsets[e + 1];
+      if (pos >= end || pos >= rec.length) continue;
+      const keyLen = rec[pos++];
+      if (pos + keyLen > end) continue;
+      const key = iconv.decode(rec.subarray(pos, pos + keyLen), encName);
+      pos += keyLen;
+
+      const tagValues = {};
+      if (numControlBytes > 0 && pos + numControlBytes <= end) {
+        const ctrlBytes = rec.subarray(pos, pos + numControlBytes);
+        pos += numControlBytes;
+
+        let ctrlIdx = 0;
+        const ptv = [];
+        for (const t of tags) {
+          if (t.eof === 0x01) {
+            ctrlIdx++;
+            continue;
+          }
+          if (ctrlIdx >= ctrlBytes.length) break;
+          const masked = ctrlBytes[ctrlIdx] & t.bitmask;
+          if (masked !== 0) {
+            let count = masked;
+            let shift = 0;
+            let maskCopy = t.bitmask;
+            while (maskCopy && (maskCopy & 1) === 0) {
+              maskCopy >>= 1;
+              shift++;
+            }
+            count >>= shift;
+            const isSingleBit = (t.bitmask & (t.bitmask - 1)) === 0;
+            let numVals = t.numValues;
+            let byteLen = null;
+            if (!isSingleBit && masked === t.bitmask) {
+              const v = readVwiForward(rec, pos);
+              byteLen = v.val;
+              pos = v.nextPos;
+            } else if (!isSingleBit) {
+              numVals = count * t.numValues;
+            }
+            ptv.push({ tag: t.tag, numVals, byteLen });
+          }
+        }
+
+        for (const item of ptv) {
+          const vals = [];
+          if (item.byteLen !== null) {
+            const limit = Math.min(end, pos + item.byteLen);
+            while (pos < limit) {
+              const v = readVwiForward(rec, pos);
+              vals.push(v.val);
+              pos = v.nextPos;
+            }
+          } else {
+            for (let k = 0; k < item.numVals && pos < end; k++) {
+              const v = readVwiForward(rec, pos);
+              vals.push(v.val);
+              pos = v.nextPos;
+            }
+          }
+          tagValues[item.tag] = vals;
+        }
+      }
+      entries.push({ key, tags: tagValues });
+    }
+  }
+
+  return { entries, readCncxString };
+}
+
+function assembleKf8Sections(rawMlBuffer, getRecord, skelIdx, fragIdx, ncxIdx, encName = 'utf8') {
+  if (!rawMlBuffer || skelIdx === 0xffffffff || fragIdx === 0xffffffff) return null;
+  const skel = parseKf8Indx(getRecord, skelIdx);
+  const frag = parseKf8Indx(getRecord, fragIdx);
+  if (!skel || !frag || skel.entries.length === 0 || frag.entries.length === 0) return null;
+
+  const ncxTitleByFileNum = new Map();
+  const ncxTitleByPos = new Map();
+  if (ncxIdx !== undefined && ncxIdx !== 0xffffffff) {
+    const ncx = parseKf8Indx(getRecord, ncxIdx);
+    if (ncx) {
+      for (const ent of ncx.entries) {
+        const pos = ent.tags[1]?.[0];
+        const cncxOff = ent.tags[3]?.[0];
+        const fileNum = ent.tags[6]?.[0];
+        if (cncxOff !== undefined) {
+          const label = ncx.readCncxString(cncxOff).replace(/\s+/g, ' ').trim();
+          if (label) {
+            if (fileNum !== undefined && !ncxTitleByFileNum.has(fileNum)) {
+              ncxTitleByFileNum.set(fileNum, label);
+            }
+            if (pos !== undefined && !ncxTitleByPos.has(pos)) {
+              ncxTitleByPos.set(pos, label);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const sections = [];
+  let fragCursor = 0;
+
+  for (let sIdx = 0; sIdx < skel.entries.length; sIdx++) {
+    const sEnt = skel.entries[sIdx];
+    const fragCount = sEnt.tags[1]?.[0] || 0;
+    const skelStart = sEnt.tags[6]?.[0];
+    const skelLen = sEnt.tags[6]?.[1];
+    if (skelStart === undefined || skelLen === undefined) continue;
+
+    const skelBuf = rawMlBuffer.subarray(
+      skelStart,
+      Math.min(rawMlBuffer.length, skelStart + skelLen)
+    );
+    const skelHtml = iconv.decode(skelBuf, encName);
+
+    const fileFrags = frag.entries.slice(fragCursor, fragCursor + fragCount);
+    fragCursor += fragCount;
+
+    const pieces = fileFrags
+      .map((f) => {
+        const insertPos = parseInt(f.key, 10) || 0;
+        const fStart = f.tags[6]?.[0];
+        const fLen = f.tags[6]?.[1];
+        const cncxOff = f.tags[2]?.[0];
+        const fRaw =
+          fStart !== undefined && fLen !== undefined
+            ? rawMlBuffer.subarray(fStart, Math.min(rawMlBuffer.length, fStart + fLen))
+            : Buffer.alloc(0);
+        return { insertPos, fStart: fStart || 0, fRaw, cncxOff };
+      })
+      .sort((a, b) => a.insertPos - b.insertPos);
+
+    let assembledBuf = skelBuf;
+    let delta = 0;
+    let titleFromNcx = ncxTitleByFileNum.get(sIdx) || ncxTitleByPos.get(skelStart) || '';
+
+    for (const p of pieces) {
+      if (!titleFromNcx && p.cncxOff !== undefined) {
+        const maybe = frag.readCncxString(p.cncxOff).replace(/\s+/g, ' ').trim();
+        if (maybe) titleFromNcx = maybe;
+      }
+      if (!titleFromNcx) {
+        titleFromNcx = ncxTitleByPos.get(p.insertPos) || ncxTitleByPos.get(p.fStart) || '';
+      }
+      // Handle both absolute rawML offsets (insertPos >= skelStart) and file-relative offsets
+      const basePos = p.insertPos >= skelStart ? p.insertPos - skelStart : p.insertPos;
+      const insertAt =
+        basePos <= skelBuf.length
+          ? Math.max(0, Math.min(assembledBuf.length, basePos + delta))
+          : Math.max(0, Math.min(assembledBuf.length, basePos));
+      assembledBuf = Buffer.concat([
+        assembledBuf.subarray(0, insertAt),
+        p.fRaw,
+        assembledBuf.subarray(insertAt)
+      ]);
+      delta += p.fRaw.length;
+    }
+
+    const html = pieces.length > 0 ? iconv.decode(assembledBuf, encName) : skelHtml;
+    sections.push({ index: sIdx, title: titleFromNcx, html });
+  }
+
+  return sections.length > 0 ? sections : null;
+}
+
+function readMobiHeaderRecord(rec0, rawTitle = '未命名小說') {
+  if (!rec0 || rec0.length < 16) return null;
+
+  const compression = rec0.readUInt16BE(0); // 1 = none, 2 = PalmDOC LZ77, 17480 = HUFF/CDIC
+  const textRecordCount = rec0.readUInt16BE(8);
+  const encryptionType = rec0.readUInt16BE(12); // 0 = none, 1 = old Mobipocket DRM, 2 = Kindle DRM
+
+  let textEncodingCode = 65001;
+  let title = rawTitle;
+  let author = '佚名';
+  let description = '';
+  let fileVersion = 0;
+  let mobiHeaderLen = 0;
+  let firstImageIndex = 0xffffffff;
+  let huffIndex = 0xffffffff;
+  let huffCount = 0;
+  let extraDataFlags = 0;
+  let fdstIndex = 0xffffffff;
+  let fdstCount = 0;
+  let ncxIndex = 0xffffffff;
+  let fragIndex = 0xffffffff;
+  let skelIndex = 0xffffffff;
+  let kf8BoundaryRec = null;
+
+  if (rec0.length >= 132 && rec0.subarray(16, 20).toString('ascii') === 'MOBI') {
+    mobiHeaderLen = rec0.readUInt32BE(20);
+    textEncodingCode = rec0.readUInt32BE(28);
+    fileVersion = rec0.readUInt32BE(36);
+    const fullNameOffset = rec0.readUInt32BE(84);
+    const fullNameLen = rec0.readUInt32BE(88);
+
+    if (rec0.length >= 120) {
+      firstImageIndex = rec0.readUInt32BE(108);
+      huffIndex = rec0.readUInt32BE(112);
+      huffCount = rec0.readUInt32BE(116);
+    }
+    if (rec0.length >= 244 && mobiHeaderLen >= 228) {
+      extraDataFlags = rec0.readUInt16BE(242);
+    }
+    if (fileVersion >= 8 && rec0.length >= 200) {
+      fdstIndex = rec0.readUInt32BE(192);
+      fdstCount = rec0.readUInt32BE(196);
+    }
+    if (fileVersion >= 8 && rec0.length >= 256 && mobiHeaderLen >= 240) {
+      ncxIndex = rec0.readUInt32BE(244);
+      fragIndex = rec0.readUInt32BE(248);
+      skelIndex = rec0.readUInt32BE(252);
+    }
+
+    const encName = textEncodingCode === 65001 ? 'utf8' : 'gb18030';
+    if (
+      fullNameOffset > 0 &&
+      fullNameLen > 0 &&
+      fullNameOffset + fullNameLen <= rec0.length
+    ) {
+      const extractedTitle = iconv
+        .decode(rec0.subarray(fullNameOffset, fullNameOffset + fullNameLen), encName)
+        .replace(/\0/g, '')
+        .trim();
+      if (extractedTitle) title = extractedTitle;
+    }
+
+    const exthFlag = rec0.length >= 132 ? rec0.readUInt32BE(128) : 0;
+    const exthOffset = 16 + mobiHeaderLen;
+    if (
+      (exthFlag & 0x40) !== 0 &&
+      exthOffset + 12 <= rec0.length &&
+      rec0.subarray(exthOffset, exthOffset + 4).toString('ascii') === 'EXTH'
+    ) {
+      const exthCount = rec0.readUInt32BE(exthOffset + 8);
+      let pos = exthOffset + 12;
+      for (let k = 0; k < exthCount && pos + 8 <= rec0.length; k++) {
+        const recType = rec0.readUInt32BE(pos);
+        const recLen = rec0.readUInt32BE(pos + 4);
+        if (recLen < 8 || pos + recLen > rec0.length) break;
+        const valBuf = rec0.subarray(pos + 8, pos + recLen);
+        if (recType === 100) {
+          const a = iconv.decode(valBuf, encName).replace(/\0/g, '').trim();
+          if (a) author = a;
+        } else if (recType === 103) {
+          const d = cheerio.load(iconv.decode(valBuf, encName)).text().replace(/\s+/g, ' ').trim();
+          if (d) description = d;
+        } else if (recType === 121 && valBuf.length >= 4) {
+          const val = valBuf.readUInt32BE(0);
+          if (val !== 0xffffffff) kf8BoundaryRec = val;
+        } else if (recType === 503) {
+          const t = iconv.decode(valBuf, encName).replace(/\0/g, '').trim();
+          if (t) title = t;
+        }
+        pos += recLen;
+      }
+    }
+  }
+
+  return {
+    compression,
+    textRecordCount,
+    encryptionType,
+    textEncodingCode,
+    fileVersion,
+    title,
+    author,
+    description,
+    firstImageIndex,
+    huffIndex,
+    huffCount,
+    extraDataFlags,
+    fdstIndex,
+    fdstCount,
+    ncxIndex,
+    fragIndex,
+    skelIndex,
+    kf8BoundaryRec
+  };
+}
+
+function detectImageMimeFromBuffer(buf) {
+  if (!buf || buf.length < 4) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp';
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  const headStr = buf.subarray(0, Math.min(128, buf.length)).toString('utf8').trimStart();
+  if (headStr.startsWith('<svg') || headStr.startsWith('<?xml')) {
+    if (headStr.includes('<svg')) return 'image/svg+xml';
+  }
+  return null;
+}
+
+function extractMobiHtmlChapter(html, fallbackTitle, resolveImgSrc) {
+  const prepped = String(html || '')
+    .replace(/<mbp:pagebreak\s*\/?>/gi, '\n')
+    .replace(/<\s*br\s*\/?>/gi, '\n');
+
+  const $ = cheerio.load(prepped);
+  $('script, style, link, meta, noscript, title').remove();
+
+  let chTitle = fallbackTitle || '';
+  if (!chTitle) {
+    chTitle =
+      $('h1, h2, h3')
+        .first()
+        .text()
+        .replace(/\s+/g, ' ')
+        .trim() || '';
+  }
+
+  const blocks = [];
+  const bodyEl = $('body').length > 0 ? $('body') : $.root();
+
+  bodyEl.find('h1, h2, h3, h4, h5, h6, p, div, li, blockquote, img').each((_, el) => {
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'img') {
+      const recAttr = $(el).attr('recindex');
+      const srcAttr = $(el).attr('src') || $(el).attr('xlink:href') || '';
+      const resolvedSrc = resolveImgSrc ? resolveImgSrc(srcAttr, recAttr) : '';
+      if (resolvedSrc) {
+        blocks.push({ type: 'image', src: resolvedSrc, alt: $(el).attr('alt') || '' });
+      }
+      return;
+    }
+    if (tag === 'div' && $(el).find('p, div, h1, h2, h3, h4, h5, h6, blockquote, ul, ol').length > 0) {
+      return;
+    }
+    const rawBlockText = $(el).text();
+    const lines = rawBlockText
+      .split(/\n+/)
+      .map((s) => s.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    const isHeading = /^h[1-6]$/.test(tag);
+    lines.forEach((line) => {
+      blocks.push({
+        type: isHeading ? 'heading' : 'paragraph',
+        text: line
+      });
+    });
+  });
+
+  if (blocks.length === 0) {
+    const plain = bodyEl.text().trim();
+    if (plain) {
+      plain.split(/\n+/).forEach((line) => {
+        const t = line.trim();
+        if (t) blocks.push({ type: 'paragraph', text: t });
+      });
+    }
+  }
+
+  const content = blocks
+    .filter((b) => b.text)
+    .map((b) => b.text)
+    .join('\n\n');
+  const wordCount = content.replace(/\s+/g, '').length;
+
+  return { title: chTitle, content, blocks, wordCount };
+}
+
+/**
+ * Parse a .mobi, .azw, or .azw3 (KF8) buffer into metadata and chapters.
+ * Supports PalmDOC (1, 2), HUFF/CDIC (17480), Combo MOBI6+KF8 (EXTH 121 / BOUNDARY),
+ * KF8 FDST/SKEL/FRAG/NCX reconstruction, DRM detection, and embedded image asset resolution.
+ */
+function parseMobiBuffer(buffer, filename = '未命名小說.mobi', bookId = '') {
   const rawTitle = path.basename(filename, path.extname(filename));
-  const ext = path.extname(filename).toLowerCase().replace('.', '') || 'mobi';
+  const rawExt = path.extname(filename).toLowerCase().replace('.', '') || 'mobi';
+  const format = rawExt === 'azw' ? 'mobi' : rawExt;
 
   if (!buffer || buffer.length < 78) {
     return {
       ...parseTxtBuffer(buffer || Buffer.alloc(0), filename),
-      format: ext
+      format
     };
   }
 
   try {
     const numRecords = buffer.readUInt16BE(76);
     if (numRecords === 0 || 78 + numRecords * 8 > buffer.length) {
-      return { ...parseTxtBuffer(buffer, filename), format: ext };
+      return { ...parseTxtBuffer(buffer, filename), format };
     }
 
     const recordOffsets = [];
     for (let i = 0; i < numRecords; i++) {
-      const offset = buffer.readUInt32BE(78 + i * 8);
-      recordOffsets.push(offset);
+      recordOffsets.push(buffer.readUInt32BE(78 + i * 8));
     }
 
     const getRecord = (idx) => {
@@ -790,154 +1390,348 @@ function parseMobiBuffer(buffer, filename = '未命名小說.mobi') {
       return buffer.subarray(start, Math.min(end, buffer.length));
     };
 
-    const rec0 = getRecord(0);
-    if (rec0.length < 16) {
-      return { ...parseTxtBuffer(buffer, filename), format: ext };
+    const primaryHdr = readMobiHeaderRecord(getRecord(0), rawTitle);
+    if (!primaryHdr) {
+      return { ...parseTxtBuffer(buffer, filename), format };
     }
 
-    const compression = rec0.readUInt16BE(0); // 1 = none, 2 = PalmDOC LZ77, 17480 = HUFF/CDIC
-    const textRecordCount = rec0.readUInt16BE(8);
+    let activeHdr = primaryHdr;
+    let headerRecIdx = 0;
 
-    let textEncodingCode = 65001; // Default UTF-8
-    let title = rawTitle;
-    let author = '佚名';
-    let extraDataFlags = 0;
-
-    // Check MOBI header magic at offset 16
-    if (rec0.length >= 132 && rec0.subarray(16, 20).toString('ascii') === 'MOBI') {
-      const mobiHeaderLen = rec0.readUInt32BE(20);
-      textEncodingCode = rec0.readUInt32BE(28);
-      const fullNameOffset = rec0.readUInt32BE(84);
-      const fullNameLen = rec0.readUInt32BE(88);
-
-      if (rec0.length >= 244 && mobiHeaderLen >= 228) {
-        extraDataFlags = rec0.readUInt16BE(242);
+    // Detect Combo MOBI6 + KF8 container via EXTH 121 or BOUNDARY record
+    if (primaryHdr.fileVersion < 8) {
+      let candidateKf8Rec = null;
+      if (primaryHdr.kf8BoundaryRec !== null && primaryHdr.kf8BoundaryRec < numRecords) {
+        const bRec = getRecord(primaryHdr.kf8BoundaryRec);
+        if (bRec.length >= 8 && bRec.subarray(0, 8).toString('ascii') === 'BOUNDARY') {
+          candidateKf8Rec = primaryHdr.kf8BoundaryRec + 1;
+        } else if (bRec.length >= 20 && bRec.subarray(16, 20).toString('ascii') === 'MOBI') {
+          candidateKf8Rec = primaryHdr.kf8BoundaryRec;
+        }
       }
-
-      const encName = textEncodingCode === 65001 ? 'utf8' : 'gb18030';
-      if (
-        fullNameOffset > 0 &&
-        fullNameLen > 0 &&
-        fullNameOffset + fullNameLen <= rec0.length
-      ) {
-        const extractedTitle = iconv
-          .decode(rec0.subarray(fullNameOffset, fullNameOffset + fullNameLen), encName)
-          .replace(/\0/g, '')
-          .trim();
-        if (extractedTitle) title = extractedTitle;
-      }
-
-      // Check EXTH header for author (type 100) and updated title (type 503)
-      const exthFlag = rec0.length >= 132 ? rec0.readUInt32BE(128) : 0;
-      const exthOffset = 16 + mobiHeaderLen;
-      if (
-        (exthFlag & 0x40) !== 0 &&
-        exthOffset + 12 <= rec0.length &&
-        rec0.subarray(exthOffset, exthOffset + 4).toString('ascii') === 'EXTH'
-      ) {
-        const exthCount = rec0.readUInt32BE(exthOffset + 8);
-        let pos = exthOffset + 12;
-        for (let k = 0; k < exthCount && pos + 8 <= rec0.length; k++) {
-          const recType = rec0.readUInt32BE(pos);
-          const recLen = rec0.readUInt32BE(pos + 4);
-          if (recLen < 8 || pos + recLen > rec0.length) break;
-          const valBuf = rec0.subarray(pos + 8, pos + recLen);
-          if (recType === 100) {
-            const a = iconv.decode(valBuf, encName).replace(/\0/g, '').trim();
-            if (a) author = a;
-          } else if (recType === 503) {
-            const t = iconv.decode(valBuf, encName).replace(/\0/g, '').trim();
-            if (t) title = t;
+      if (candidateKf8Rec === null) {
+        for (let r = 1; r < numRecords - 1; r++) {
+          const rec = getRecord(r);
+          if (rec.length === 8 && rec.subarray(0, 8).toString('ascii') === 'BOUNDARY') {
+            candidateKf8Rec = r + 1;
+            break;
           }
-          pos += recLen;
+        }
+      }
+      if (candidateKf8Rec !== null && candidateKf8Rec < numRecords) {
+        const kf8Hdr = readMobiHeaderRecord(getRecord(candidateKf8Rec), primaryHdr.title);
+        if (kf8Hdr && kf8Hdr.fileVersion >= 8) {
+          activeHdr = kf8Hdr;
+          headerRecIdx = candidateKf8Rec;
+          if (activeHdr.author === '佚名' && primaryHdr.author !== '佚名') {
+            activeHdr.author = primaryHdr.author;
+          }
+          if (!activeHdr.description && primaryHdr.description) {
+            activeHdr.description = primaryHdr.description;
+          }
+          if (activeHdr.title === primaryHdr.title && primaryHdr.title !== rawTitle) {
+            activeHdr.title = primaryHdr.title;
+          }
         }
       }
     }
 
-    // Strip trailing multibyte overlap / extra data entries from each text record
-    const trimRecordTrailingEntries = (recBuf) => {
-      if (!extraDataFlags || recBuf.length === 0) return recBuf;
-      let end = recBuf.length;
-      // Handle flags bit 1..15
-      let flags = extraDataFlags >> 1;
-      while (flags > 0 && end > 0) {
-        if (flags & 1) {
-          // Variable-length backward-encoded size at end of record
-          let size = 0;
-          let shift = 0;
-          let pos = end - 1;
-          while (pos >= 0 && shift < 28) {
-            const b = recBuf[pos--];
-            size |= (b & 0x7f) << shift;
-            shift += 7;
-            if ((b & 0x80) !== 0) break;
+    const title = activeHdr.title || primaryHdr.title || rawTitle;
+    const author = activeHdr.author !== '佚名' ? activeHdr.author : primaryHdr.author;
+    const description = activeHdr.description || primaryHdr.description || '';
+    const encLabel = activeHdr.textEncodingCode === 65001 ? 'UTF-8' : 'GB18030';
+
+    // Handle Kindle / Mobipocket DRM explicitly instead of rendering corrupted bytes
+    if (activeHdr.encryptionType !== 0) {
+      const drmName =
+        activeHdr.encryptionType === 2
+          ? 'Kindle DRM (TPZ / PID / KFX 保護)'
+          : `Mobipocket DRM（加密類型 ${activeHdr.encryptionType}）`;
+      const msg = `此 ${format.toUpperCase()} 檔案受 ${drmName} 加密保護，無法直接解密閱讀。請先使用 Calibre 與 DeDRM 等工具解除加密後，再重新匯入書庫。`;
+      return {
+        title,
+        author,
+        description: msg,
+        encoding: encLabel,
+        format,
+        totalChapters: 1,
+        totalWords: msg.length,
+        chapters: [
+          {
+            index: 0,
+            title: '檔案受 DRM 加密保護',
+            content: msg,
+            blocks: [{ type: 'paragraph', text: msg }],
+            wordCount: msg.length
           }
-          if (size > 0 && size <= end) {
-            end -= size;
-          }
+        ]
+      };
+    }
+
+    // Resolve record index with combo offset fallback
+    const resolveMagicRecIdx = (rawIdx, expectedMagic) => {
+      if (rawIdx === undefined || rawIdx === null || rawIdx === 0xffffffff) return 0xffffffff;
+      if (headerRecIdx > 0 && rawIdx + headerRecIdx < numRecords) {
+        const shifted = getRecord(rawIdx + headerRecIdx);
+        if (!expectedMagic || shifted.subarray(0, expectedMagic.length).toString('ascii') === expectedMagic) {
+          return rawIdx + headerRecIdx;
         }
-        flags >>= 1;
       }
-      if ((extraDataFlags & 1) !== 0 && end > 0) {
-        const overlap = (recBuf[end - 1] & 0x03) + 1;
-        if (overlap <= end) end -= overlap;
+      if (rawIdx < numRecords) {
+        const direct = getRecord(rawIdx);
+        if (!expectedMagic || direct.subarray(0, expectedMagic.length).toString('ascii') === expectedMagic) {
+          return rawIdx;
+        }
       }
-      return recBuf.subarray(0, end);
+      return 0xffffffff;
     };
 
-    const maxRec = Math.min(numRecords - 1, textRecordCount || numRecords - 1);
+    const effectiveGetRecord = (idx) => getRecord(idx);
+
+    // Prepare HUFF/CDIC decompressor if compression === 17480
+    let huffReader = null;
+    if (activeHdr.compression === 17480) {
+      const huffStart = resolveMagicRecIdx(activeHdr.huffIndex, 'HUFF');
+      if (huffStart !== 0xffffffff) {
+        huffReader = new HuffCdicDecompressor();
+        huffReader.loadHuff(getRecord(huffStart));
+        const totalDictRecs = Math.max(1, activeHdr.huffCount || 2);
+        for (let k = 1; k < totalDictRecs && huffStart + k < numRecords; k++) {
+          huffReader.loadCdic(getRecord(huffStart + k));
+        }
+      }
+    }
+
+    const firstTextRec = headerRecIdx + 1;
+    const textRecCount = activeHdr.textRecordCount || Math.max(0, numRecords - firstTextRec);
+    const lastTextRec = Math.min(numRecords - 1, headerRecIdx + textRecCount);
     const decompressedChunks = [];
 
-    for (let r = 1; r <= maxRec; r++) {
+    for (let r = firstTextRec; r <= lastTextRec; r++) {
       let rawRec = getRecord(r);
       if (!rawRec || rawRec.length === 0) continue;
-      rawRec = trimRecordTrailingEntries(rawRec);
+      rawRec = trimMobiTrailingEntries(rawRec, activeHdr.extraDataFlags);
+      if (!rawRec || rawRec.length === 0) continue;
 
-      if (compression === 1) {
+      if (activeHdr.compression === 1) {
         decompressedChunks.push(rawRec);
-      } else if (compression === 2) {
+      } else if (activeHdr.compression === 2) {
         decompressedChunks.push(decompressPalmDocRecord(rawRec));
+      } else if (activeHdr.compression === 17480 && huffReader && huffReader.initialized) {
+        decompressedChunks.push(huffReader.unpack(rawRec));
       } else {
-        // Fallback for unsupported HUFF/CDIC: push raw bytes
         decompressedChunks.push(rawRec);
       }
     }
 
-    const fullTextBuffer = Buffer.concat(decompressedChunks);
-    let htmlOrText = '';
-    if (textEncodingCode === 65001) {
-      htmlOrText = fullTextBuffer.toString('utf8');
-    } else {
-      htmlOrText = decodeBuffer(fullTextBuffer).text;
+    let rawMlBuffer = Buffer.concat(decompressedChunks);
+
+    // Slice Flow 0 via KF8 FDST to exclude trailing CSS/font/SVG binary streams
+    const fdstIdx = resolveMagicRecIdx(activeHdr.fdstIndex, 'FDST');
+    if (fdstIdx !== 0xffffffff) {
+      const fdstRec = getRecord(fdstIdx);
+      if (fdstRec.length >= 20 && fdstRec.subarray(0, 4).toString('ascii') === 'FDST') {
+        const secStart = fdstRec.readUInt32BE(4);
+        const numFlows = fdstRec.readUInt32BE(8);
+        if (numFlows >= 1 && secStart + 8 <= fdstRec.length) {
+          const flow0Start = fdstRec.readUInt32BE(secStart);
+          const flow0End = fdstRec.readUInt32BE(secStart + 4);
+          if (flow0End > flow0Start && flow0Start < rawMlBuffer.length) {
+            rawMlBuffer = rawMlBuffer.subarray(flow0Start, Math.min(rawMlBuffer.length, flow0End));
+          }
+        }
+      }
     }
 
-    // Convert MOBI HTML markup (<mbp:pagebreak/>, <p>, <br>, <h1>..<h4>, <div>) into clean plain text with linebreaks
-    let cleanText = htmlOrText
-      .replace(/<mbp:pagebreak\s*\/?>/gi, '\n\n')
-      .replace(/<\s*br\s*\/?>/gi, '\n')
-      .replace(/<\/\s*(p|div|h[1-6]|li|blockquote|tr)\s*>/gi, '\n')
-      .replace(/<script[\s\S]*?<\/script>/gi, '')
-      .replace(/<style[\s\S]*?<\/style>/gi, '')
-      .replace(/<[^>]+>/g, '');
+    // Build embedded image resolver (kindle:embed:XXXX base32 or recindex decimal -> PDB record index)
+    const imageBaseCandidates = [];
+    if (activeHdr.firstImageIndex !== 0xffffffff) {
+      if (headerRecIdx > 0 && activeHdr.firstImageIndex + headerRecIdx < numRecords) {
+        imageBaseCandidates.push(activeHdr.firstImageIndex + headerRecIdx);
+      }
+      if (activeHdr.firstImageIndex < numRecords) {
+        imageBaseCandidates.push(activeHdr.firstImageIndex);
+      }
+    }
+    if (
+      primaryHdr.firstImageIndex !== 0xffffffff &&
+      primaryHdr.firstImageIndex < numRecords &&
+      !imageBaseCandidates.includes(primaryHdr.firstImageIndex)
+    ) {
+      imageBaseCandidates.push(primaryHdr.firstImageIndex);
+    }
 
-    // Decode common HTML entities
-    const $entities = cheerio.load(`<div>${cleanText}</div>`);
-    cleanText = $entities('div').text();
+    const resolveImgSrc = (srcAttr, recAttr) => {
+      if (!bookId) return '';
+      let zeroBasedOffset = -1;
+      if (recAttr && /^\d+$/.test(String(recAttr).trim())) {
+        zeroBasedOffset = parseInt(String(recAttr).trim(), 10) - 1;
+      } else if (srcAttr) {
+        const embedMatch = String(srcAttr).match(/kindle:embed:([0-9a-zA-Z]+)/i);
+        if (embedMatch) {
+          zeroBasedOffset = parseInt(embedMatch[1], 32) - 1;
+        }
+      }
+      if (zeroBasedOffset < 0) return '';
+      for (const base of imageBaseCandidates) {
+        const targetRecIdx = base + zeroBasedOffset;
+        if (targetRecIdx > 0 && targetRecIdx < numRecords) {
+          if (detectImageMimeFromBuffer(getRecord(targetRecIdx))) {
+            return `/api/books/${encodeURIComponent(bookId)}/asset/mobi-img/${targetRecIdx}`;
+          }
+        }
+      }
+      return '';
+    };
 
-    const parsedTxt = parseTxtBuffer(Buffer.from(cleanText, 'utf8'), `${title}.txt`);
+    const textEncName = activeHdr.textEncodingCode === 65001 ? 'utf8' : 'gb18030';
+    const decodeRawMlText = (buf) => {
+      if (activeHdr.textEncodingCode === 65001) return buf.toString('utf8');
+      return decodeBuffer(buf).text;
+    };
+
+    const chapters = [];
+
+    // Try KF8 SKEL/FRAG/NCX chapter reconstruction first when present
+    const skelIdx = resolveMagicRecIdx(activeHdr.skelIndex, 'INDX');
+    const fragIdx = resolveMagicRecIdx(activeHdr.fragIndex, 'INDX');
+    const ncxIdx = resolveMagicRecIdx(activeHdr.ncxIndex, 'INDX');
+    let kf8Sections = null;
+    if (activeHdr.fileVersion >= 8 && skelIdx !== 0xffffffff && fragIdx !== 0xffffffff) {
+      kf8Sections = assembleKf8Sections(
+        rawMlBuffer,
+        effectiveGetRecord,
+        skelIdx,
+        fragIdx,
+        ncxIdx,
+        textEncName
+      );
+      if (kf8Sections) {
+        const totalSectionHtmlLen = kf8Sections.reduce((acc, s) => acc + s.html.length, 0);
+        if (totalSectionHtmlLen < rawMlBuffer.length * 0.25) {
+          kf8Sections = null;
+        }
+      }
+    }
+
+    const pushHtmlSegment = (segHtml, hintTitle = '') => {
+      const extracted = extractMobiHtmlChapter(segHtml, hintTitle, resolveImgSrc);
+      if (extracted.wordCount === 0 && extracted.blocks.length === 0) return;
+
+      // If single giant segment (> 25000 chars), split further using TXT chapter regex / chunking
+      if (extracted.wordCount > 25000 && chapters.length === 0 && !hintTitle) {
+        const subParsed = parseTxtBuffer(Buffer.from(extracted.content, 'utf8'), `${title}.txt`);
+        if (subParsed.chapters.length > 1) {
+          subParsed.chapters.forEach((sub) => {
+            chapters.push({
+              index: chapters.length,
+              title: sub.title,
+              content: sub.content,
+              blocks: sub.content
+                .split(/\n+/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+                .map((t) => ({ type: 'paragraph', text: t })),
+              wordCount: sub.wordCount
+            });
+          });
+          return;
+        }
+      }
+
+      chapters.push({
+        index: chapters.length,
+        title: extracted.title || `第 ${chapters.length + 1} 節`,
+        content: extracted.content,
+        blocks: extracted.blocks,
+        wordCount: extracted.wordCount
+      });
+    };
+
+    if (kf8Sections && kf8Sections.length > 0) {
+      kf8Sections.forEach((sec) => pushHtmlSegment(sec.html, sec.title));
+    }
+
+    if (chapters.length === 0) {
+      let htmlOrText = decodeRawMlText(rawMlBuffer);
+      // Trim trailing non-HTML garbage past the final </html> if present
+      const lastHtmlEnd = htmlOrText.toLowerCase().lastIndexOf('</html>');
+      if (lastHtmlEnd > 200 && htmlOrText.length - (lastHtmlEnd + 7) > 64) {
+        htmlOrText = htmlOrText.slice(0, lastHtmlEnd + 7);
+      }
+
+      // Split on <mbp:pagebreak/> or multiple <html ...> boundaries when present
+      let segments = htmlOrText.split(/<mbp:pagebreak\s*\/?>/i);
+      if (segments.length <= 1) {
+        const byHtmlDoc = htmlOrText.split(/(?=<html[\s>])/i).filter((s) => s.trim().length > 0);
+        if (byHtmlDoc.length >= 2) {
+          segments = byHtmlDoc;
+        }
+      }
+
+      if (segments.length >= 2) {
+        segments.forEach((seg) => pushHtmlSegment(seg, ''));
+      } else {
+        // Check if single HTML stream contains multiple top-level headings (h1/h2)
+        const byHeading = htmlOrText.split(/(?=<h[12][\s>])/i).filter((s) => s.trim().length > 0);
+        if (byHeading.length >= 2) {
+          byHeading.forEach((seg) => pushHtmlSegment(seg, ''));
+        } else {
+          pushHtmlSegment(htmlOrText, '');
+        }
+      }
+    }
+
+    if (chapters.length === 0) {
+      const fallbackTxt = parseTxtBuffer(Buffer.from(decodeRawMlText(rawMlBuffer), 'utf8'), `${title}.txt`);
+      return {
+        ...fallbackTxt,
+        title,
+        author: author !== '佚名' ? author : fallbackTxt.author,
+        description: description || fallbackTxt.description,
+        format,
+        encoding: encLabel
+      };
+    }
+
+    const totalWords = chapters.reduce((acc, ch) => acc + ch.wordCount, 0);
     return {
-      ...parsedTxt,
       title,
-      author: author !== '佚名' ? author : parsedTxt.author,
-      format: ext,
-      encoding: textEncodingCode === 65001 ? 'UTF-8' : 'GB18030'
+      author,
+      description: description || (chapters[0] ? chapters[0].content.slice(0, 180).replace(/\s+/g, ' ') : ''),
+      encoding: encLabel,
+      format,
+      totalChapters: chapters.length,
+      totalWords,
+      chapters
     };
   } catch (err) {
     return {
       ...parseTxtBuffer(buffer, filename),
-      format: ext
+      format
     };
   }
+}
+
+/**
+ * Extract an embedded image record from a MOBI / AZW / AZW3 PDB buffer (`mobi-img/<recordIndex>`)
+ */
+function getMobiAsset(buffer, assetPath) {
+  if (!buffer || buffer.length < 78) return null;
+  const match = String(assetPath || '').match(/^mobi-img\/(\d+)$/);
+  if (!match) return null;
+  const recIdx = parseInt(match[1], 10);
+  const numRecords = buffer.readUInt16BE(76);
+  if (isNaN(recIdx) || recIdx <= 0 || recIdx >= numRecords || 78 + numRecords * 8 > buffer.length) {
+    return null;
+  }
+  const start = buffer.readUInt32BE(78 + recIdx * 8);
+  const end = recIdx + 1 < numRecords ? buffer.readUInt32BE(78 + (recIdx + 1) * 8) : buffer.length;
+  if (start >= buffer.length || end <= start) return null;
+
+  const data = buffer.subarray(start, Math.min(end, buffer.length));
+  const contentType = detectImageMimeFromBuffer(data) || 'application/octet-stream';
+  return { data, contentType };
 }
 
 const PDF_CHAPTER_HEADING_REGEX =
@@ -2497,5 +3291,6 @@ module.exports = {
   reflowPdfText,
   extractPdfBuiltin,
   getEpubAsset,
+  getMobiAsset,
   getZipAsset: getEpubAsset
 };
