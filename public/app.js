@@ -220,7 +220,8 @@
     SYNC_KEY: 'novel_reader_sync_key',
     CUSTOM_API: 'novel_reader_custom_api',
     WEBDAV_CFG: 'novel_reader_webdav_cfg',
-    LOCAL_SYNC_CACHE: 'novel_reader_sync_cache'
+    LOCAL_SYNC_CACHE: 'novel_reader_sync_cache',
+    LIBRARY_SNAPSHOT: 'novel_reader_library_snapshot_v1'
   };
 
   const state = {
@@ -238,6 +239,10 @@
 
     books: [],
     inMemoryBooks: new Map(), // For static/WebDAV direct mode parsed books
+    bookTocCache: new Map(), // LRU client cache: `${bookId}:${convertMode}` -> book TOC
+    chapterCache: new Map(), // LRU client cache: `${bookId}:${chIdx}:${convertMode}` -> chapter
+    inFlightPrefetches: new Map(),
+    libraryScrollY: 0,
     selectedFolder: 'ALL',
     selectedFormat: 'ALL',
     selectedPubStatus: 'ALL',
@@ -257,6 +262,7 @@
     totalPages: 1,
     totalBooksCount: 0,
     folderCountsMap: {},
+    folderEntries: [],
 
     // Synced User Data
     progress: {},
@@ -280,6 +286,7 @@
       bottomSafePx: 'auto',      // 'auto' | 0 | 64 | 96 | 128 (EInkBro 底部工具列避讓留白)
       einkStylusOnly: false,     // BOOX 電磁筆防誤觸：僅限 pen 指標畫線，手指保留捲動
       pageTurnerMode: 'page',    // 'page' (標準頁內翻頁) | 'swapped' (反轉握持) | 'chapter' (整章切換)
+      microGripMode: 'standard', // 'standard' (標準橫握) | 'right_hand' (右手直握) | 'left_hand' (左手直握)
       pageTurnerNextKey: '',     // Learned custom key token "code|key|keyCode|label"
       pageTurnerPrevKey: '',     // Learned custom key token "code|key|keyCode|label"
       clickFlip: 'both',         // 'both' | 'left_next' | 'next_only' | 'off'
@@ -640,7 +647,7 @@
   }
 
   function isEinkBrowserUA() {
-    return /EinkBro|Onyx|BOOX|NoteAir|TabUltra|Palma|Poke|Leaf|Nova|Mira/i.test(navigator.userAgent || '');
+    return /EinkBro|Onyx|BOOX|Note\s*Air|Tab\s*(?:Ultra|X)|Go\s*(?:Color|10)|Palma|Poke|Leaf|Nova|Mira/i.test(navigator.userAgent || '');
   }
 
   function isLikelyAndroidOrEink() {
@@ -747,6 +754,7 @@
   function matchesTurnerBinding(e, savedToken) {
     if (!savedToken) return false;
     const [sCode = '', sKey = '', sKc = '0'] = String(savedToken).split('|');
+    if (sCode.startsWith('GP:')) return false;
     if (sCode && e.code && sCode === e.code) return true;
     if (sKey && sKey !== 'Unidentified' && e.key && e.key === sKey) return true;
     const kc = e.keyCode || e.which || 0;
@@ -754,6 +762,16 @@
       return true;
     }
     return false;
+  }
+
+  function setLruCache(map, key, value, maxItems = 24) {
+    if (!map) return;
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    if (map.size > maxItems) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
   }
 
   function loadLocalJson(key, fallback) {
@@ -3435,67 +3453,145 @@
     }));
   }
 
+  function parseTimestampMsClient(val) {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (!val) return 0;
+    const ms = Date.parse(val);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function buildSortedFoldersListClient(books, dirMtimes = {}) {
+    const statsMap = new Map();
+    for (const item of books || []) {
+      const folder = item.originalFolder || item.folder || '未分類書庫';
+      let entry = statsMap.get(folder);
+      if (!entry) {
+        entry = {
+          folder,
+          count: 0,
+          lastModified: parseTimestampMsClient(dirMtimes[folder])
+        };
+        statsMap.set(folder, entry);
+      }
+      entry.count += 1;
+      const itemMs = parseTimestampMsClient(item.mtime || item.updatedAt);
+      if (itemMs > entry.lastModified) {
+        entry.lastModified = itemMs;
+      }
+    }
+
+    return Array.from(statsMap.values()).sort((a, b) => {
+      if (b.lastModified !== a.lastModified) return b.lastModified - a.lastModified;
+      if (b.count !== a.count) return b.count - a.count;
+      return a.folder.localeCompare(b.folder, 'zh-Hant');
+    });
+  }
+
+  function applyFolderEntriesToState(entries) {
+    state.folderEntries = Array.isArray(entries) ? entries : [];
+    const map = {};
+    state.folderEntries.forEach((e) => {
+      if (e && e.folder) map[e.folder] = e.count || 0;
+    });
+    state.folderCountsMap = map;
+  }
+
+  function saveLibrarySnapshot(payload) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.LIBRARY_SNAPSHOT, JSON.stringify(payload));
+    } catch (_) {}
+  }
+
+  function hydrateLibrarySnapshot() {
+    if (
+      state.offlineOnly ||
+      state.currentPage !== 1 ||
+      state.selectedFolder !== 'ALL' ||
+      state.selectedFormat !== 'ALL' ||
+      state.selectedPubStatus !== 'ALL' ||
+      state.selectedReadStatus !== 'ALL' ||
+      (state.searchQuery && state.searchQuery.trim())
+    ) {
+      return false;
+    }
+    const snap = loadLocalJson(STORAGE_KEYS.LIBRARY_SNAPSHOT, null);
+    if (!snap || !Array.isArray(snap.books) || snap.books.length === 0) return false;
+    state.books = snap.books;
+    state.totalBooksCount = snap.total || snap.books.length;
+    state.totalPages = snap.totalPages || 1;
+    state.statusCounts = snap.statusCounts || null;
+    if (Array.isArray(snap.foldersList)) {
+      applyFolderEntriesToState(snap.foldersList);
+    } else {
+      applyFolderEntriesToState(buildSortedFoldersListClient(snap.books));
+    }
+    const connText = document.getElementById('conn-status-text');
+    if (connText) {
+      const countDisplay = (snap.totalAll || snap.total || snap.books.length).toLocaleString();
+      connText.textContent = `⚡ 已顯示快取書庫 (${countDisplay} 本) · 同步中...`;
+    }
+    renderLibrary();
+    return true;
+  }
+
   async function loadLibrary(page = state.currentPage, skipBackfillRefresh = false) {
     state.currentPage = page;
     const connDot = document.getElementById('conn-dot');
     const connText = document.getElementById('conn-status-text');
 
-    await refreshOfflineCatalog();
-
     if (state.offlineOnly) {
+      await refreshOfflineCatalog();
       const offlineList = getOfflineBooksList();
       state.books = offlineList;
       state.totalBooksCount = offlineList.length;
       state.totalPages = 1;
       state.statusCounts = null;
-      const fMap = {};
-      offlineList.forEach((b) => {
-        const key = b.originalFolder || b.folder || '離線書庫';
-        fMap[key] = (fMap[key] || 0) + 1;
-      });
-      state.folderCountsMap = fMap;
+      applyFolderEntriesToState(buildSortedFoldersListClient(offlineList));
       connDot.classList.remove('offline');
       connText.textContent = `💾 本機離線書庫 (${offlineList.length} 本已快取 · 省電零網路流量)`;
       renderLibrary();
       return;
     }
 
+    // Fire offline catalog refresh without blocking network requests
+    refreshOfflineCatalog().catch(() => {});
+
     let nasLoaded = false;
     let syncResult = null;
     try {
-      // 1. Probe NAS Backend API (/api/health with wake-up retry on first check)
-      const healthOk = state.serverAvailable || Boolean(await probeNasHealthWithRetry());
-      if (healthOk) {
-        state.serverAvailable = true;
-        state.connectionMode = 'nas-server';
+      const queryParams = new URLSearchParams({
+        convert: state.settings.convertMode,
+        syncKey: state.syncKey || 'default',
+        page: String(state.currentPage),
+        limit: String(state.pageSize),
+        folder: state.selectedFolder,
+        format: state.selectedFormat,
+        pubStatus: state.selectedPubStatus || 'ALL',
+        readStatus: state.selectedReadStatus || 'ALL',
+        sort: state.sortBy,
+        q: state.searchQuery
+      });
 
-        const queryParams = new URLSearchParams({
-          convert: state.settings.convertMode,
-          syncKey: state.syncKey || 'default',
-          page: String(state.currentPage),
-          limit: String(state.pageSize),
-          folder: state.selectedFolder,
-          format: state.selectedFormat,
-          pubStatus: state.selectedPubStatus || 'ALL',
-          readStatus: state.selectedReadStatus || 'ALL',
-          sort: state.sortBy,
-          q: state.searchQuery
-        });
+      const fetchBooksDirect = () =>
+        apiFetch(`/api/books?${queryParams.toString()}`, { timeoutMs: 25000 });
 
-        const cfgPromise = skipBackfillRefresh
-          ? Promise.resolve(null)
-          : apiFetch('/api/config', { timeoutMs: 6500 }).catch(() => null);
-        const booksPromise = apiFetch(`/api/books?${queryParams.toString()}`, { timeoutMs: 25000 });
-        const syncPromise = skipBackfillRefresh
-          ? Promise.resolve({ synced: false, pushedLocal: false })
-          : pullCloudSync(true, { skipRender: true });
+      const cfgPromise = skipBackfillRefresh
+        ? Promise.resolve(null)
+        : apiFetch('/api/config', { timeoutMs: 6500 }).catch(() => null);
+      const syncPromise = skipBackfillRefresh
+        ? Promise.resolve({ synced: false, pushedLocal: false })
+        : pullCloudSync(true, { skipRender: true });
 
-        const [cfgRes, booksRes, syncOutcome] = await Promise.all([
+      let booksRes = null;
+      try {
+        // Direct parallel fetch skips serial /api/health round-trip!
+        const [cfgRes, bRes, syncOutcome] = await Promise.all([
           cfgPromise,
-          booksPromise,
+          fetchBooksDirect(),
           syncPromise
         ]);
-
+        booksRes = bRes;
+        syncResult = syncOutcome;
         if (cfgRes && cfgRes.ok && cfgRes.config) {
           state.webdavConfig = {
             ...state.webdavConfig,
@@ -3505,13 +3601,50 @@
             webdavBasePath: cfgRes.config.webdavBasePath || state.webdavConfig.webdavBasePath
           };
         }
+      } catch (_) {
+        // Retry once via health probe in case Tailscale/NAS was waking up
+        const healthOk = Boolean(await probeNasHealthWithRetry());
+        if (healthOk) {
+          booksRes = await fetchBooksDirect();
+        }
+      }
 
+      if (booksRes && booksRes.ok) {
+        state.serverAvailable = true;
+        state.connectionMode = 'nas-server';
         state.books = booksRes.books || [];
         state.totalBooksCount = booksRes.total || 0;
         state.totalPages = booksRes.totalPages || 1;
-        state.folderCountsMap = booksRes.folders || {};
         state.statusCounts = booksRes.statusCounts || null;
-        syncResult = syncOutcome;
+
+        if (Array.isArray(booksRes.foldersList)) {
+          applyFolderEntriesToState(booksRes.foldersList);
+        } else {
+          state.folderCountsMap = booksRes.folders || {};
+          state.folderEntries = Object.entries(state.folderCountsMap).map(([folder, count]) => ({
+            folder,
+            count,
+            lastModified: 0
+          }));
+        }
+
+        if (
+          state.currentPage === 1 &&
+          state.selectedFolder === 'ALL' &&
+          state.selectedFormat === 'ALL' &&
+          state.selectedPubStatus === 'ALL' &&
+          state.selectedReadStatus === 'ALL' &&
+          !state.searchQuery.trim()
+        ) {
+          saveLibrarySnapshot({
+            total: state.totalBooksCount,
+            totalAll: booksRes.totalAll || state.totalBooksCount,
+            totalPages: state.totalPages,
+            statusCounts: state.statusCounts,
+            foldersList: state.folderEntries,
+            books: state.books
+          });
+        }
 
         connDot.classList.remove('offline');
         const countDisplay = (booksRes.totalAll || booksRes.total || 0).toLocaleString();
@@ -3536,6 +3669,7 @@
         const directBooks = await listDirectWebdavBooks();
         state.connectionMode = 'webdav-direct';
         state.books = directBooks;
+        applyFolderEntriesToState(buildSortedFoldersListClient(directBooks));
         connDot.classList.remove('offline');
         connText.textContent = `WebDAV 直接連線 (${state.books.length} 本小說)`;
         await pullCloudSync(true);
@@ -3554,6 +3688,7 @@
       state.totalBooksCount = offlineList.length;
       state.totalPages = 1;
       state.statusCounts = null;
+      applyFolderEntriesToState(buildSortedFoldersListClient(offlineList));
       connDot.classList.remove('offline');
       connText.textContent = `📴 離線閱讀模式 (${offlineList.length} 本本機離線書 · 省電中)`;
       renderLibrary();
@@ -3582,6 +3717,7 @@
             mtime: b.mtime
           };
         });
+        applyFolderEntriesToState(buildSortedFoldersListClient(state.books));
         connDot.classList.remove('offline');
         connText.textContent = `雲端書庫展示模式 (${state.books.length} 本小說 · 可於設定連回私人 NAS)`;
         renderLibrary();
@@ -3791,6 +3927,41 @@
     document.getElementById('book-status-modal').classList.add('open');
   }
 
+  function scheduleBookPrefetch(bookId, chapterIdx = 0) {
+    if (!bookId || !state.serverAvailable || state.offlineOnly || state.inMemoryBooks.has(bookId)) {
+      return;
+    }
+    const mode = state.settings.convertMode || 's2twp';
+    const tocKey = `${bookId}:${mode}`;
+    const chKey = `${bookId}:${chapterIdx}:${mode}`;
+    if (state.bookTocCache.has(tocKey) && state.chapterCache.has(chKey)) return;
+    if (state.inFlightPrefetches.has(chKey)) return;
+
+    const task = apiFetch(
+      `/api/books/${encodeURIComponent(bookId)}/open?chapter=${chapterIdx}&convert=${encodeURIComponent(mode)}`,
+      { timeoutMs: 8000 }
+    )
+      .then((res) => {
+        if (res && res.ok && res.book) {
+          setLruCache(state.bookTocCache, tocKey, res.book, 24);
+          if (res.chapter) {
+            setLruCache(
+              state.chapterCache,
+              `${bookId}:${res.chapter.index}:${mode}`,
+              res.chapter,
+              64
+            );
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        state.inFlightPrefetches.delete(chKey);
+      });
+
+    state.inFlightPrefetches.set(chKey, task);
+  }
+
   function renderContinueReading() {
     const section = document.getElementById('continue-reading-section');
     const grid = document.getElementById('continue-reading-grid');
@@ -3807,6 +3978,7 @@
 
     section.style.display = 'block';
     grid.innerHTML = '';
+    const frag = document.createDocumentFragment();
 
     progressEntries.forEach((prog) => {
       const displayTitle = convertStr(prog.title || '未命名小說');
@@ -3837,16 +4009,21 @@
           </div>
         </div>
       `;
+      const prewarm = () => scheduleBookPrefetch(prog.bookId, prog.chapterIndex || 0);
+      card.addEventListener('pointerenter', prewarm, { passive: true });
+      card.addEventListener('touchstart', prewarm, { passive: true });
       card.addEventListener('click', () => {
         openBookReader(prog.bookId, prog.chapterIndex || 0, prog.scrollPercent || 0);
       });
-      grid.appendChild(card);
+      frag.appendChild(card);
     });
+    grid.appendChild(frag);
   }
 
   function renderFolderTabs() {
     const container = document.getElementById('folder-tabs');
     container.innerHTML = '';
+    const frag = document.createDocumentFragment();
 
     const allBtn = document.createElement('button');
     allBtn.type = 'button';
@@ -3857,27 +4034,45 @@
       state.currentPage = 1;
       loadLibrary(1);
     });
-    container.appendChild(allBtn);
+    frag.appendChild(allBtn);
 
-    // If server returned folderCountsMap, render top folders
-    const entries = Object.entries(state.folderCountsMap || {});
-    // Sort folders by book count descending, limit top 12 to avoid clutter
-    entries.sort((a, b) => b[1] - a[1]);
-    const topFolders = entries.slice(0, 15);
+    // Sort folders by lastModified descending (most recently changed first)
+    const rawEntries =
+      Array.isArray(state.folderEntries) && state.folderEntries.length > 0
+        ? state.folderEntries.slice()
+        : Object.entries(state.folderCountsMap || {}).map(([folder, count]) => ({
+            folder,
+            count,
+            lastModified: 0
+          }));
 
-    topFolders.forEach(([folder, count]) => {
+    rawEntries.sort((a, b) => {
+      const ma = parseTimestampMsClient(a.lastModified);
+      const mb = parseTimestampMsClient(b.lastModified);
+      if (mb !== ma) return mb - ma;
+      if ((b.count || 0) !== (a.count || 0)) return (b.count || 0) - (a.count || 0);
+      return String(a.folder || '').localeCompare(String(b.folder || ''), 'zh-Hant');
+    });
+
+    const topFolders = rawEntries.slice(0, 15);
+
+    topFolders.forEach(({ folder, count, lastModified }) => {
       const displayFolder = convertStr(folder);
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `folder-tab ${state.selectedFolder === folder ? 'active' : ''}`;
       btn.textContent = `📁 ${displayFolder} (${count})`;
+      if (lastModified > 0) {
+        btn.title = `上次變更：${new Date(lastModified).toLocaleString('zh-TW')}`;
+      }
       btn.addEventListener('click', () => {
         state.selectedFolder = folder;
         state.currentPage = 1;
         loadLibrary(1);
       });
-      container.appendChild(btn);
+      frag.appendChild(btn);
     });
+    container.appendChild(frag);
   }
 
   function renderPaginationBar() {
@@ -3949,6 +4144,7 @@
       return;
     }
 
+    const frag = document.createDocumentFragment();
     displayBooks.forEach((book) => {
       const prog = state.progress[book.id];
       const toneClass = getCoverToneClass(book.id);
@@ -4069,6 +4265,10 @@
       card.addEventListener('pointerup', cancelLongPress);
       card.addEventListener('pointercancel', cancelLongPress);
 
+      const prewarmCard = () => scheduleBookPrefetch(book.id, prog ? prog.chapterIndex || 0 : 0);
+      card.addEventListener('pointerenter', prewarmCard, { passive: true });
+      card.addEventListener('touchstart', prewarmCard, { passive: true });
+
       card.addEventListener('click', (e) => {
         if (e.target.closest('.book-tag-btn, .book-download-btn')) return;
         if (longPressTriggered) {
@@ -4090,8 +4290,9 @@
         openBookReader(book.id, startChapter, startScroll);
       });
 
-      grid.appendChild(card);
+      frag.appendChild(card);
     });
+    grid.appendChild(frag);
   }
 
   // ==========================================================================
@@ -4128,14 +4329,29 @@
   }
 
   async function openBookReader(bookId, chapterIndex = 0, targetScrollPercent = 0) {
+    state.libraryScrollY = window.scrollY || window.pageYOffset || 0;
     document.getElementById('library-view').style.display = 'none';
     const readerView = document.getElementById('reader-view');
     readerView.classList.add('active');
     window.scrollTo({ top: 0, behavior: 'instant' });
 
-    document.getElementById('reader-book-title').textContent = '正在串流載入書籍目錄...';
-    document.getElementById('chapter-main-title').textContent = '載入中...';
-    document.getElementById('chapter-body').innerHTML = '<p>正在從 NAS 線上讀取章節內容（免下載整本檔案）...</p>';
+    const knownMeta =
+      state.books.find((b) => b.id === bookId) ||
+      state.progress?.[bookId] ||
+      null;
+    const convertMode = state.settings.convertMode || 's2twp';
+    const tocCacheKey = `${bookId}:${convertMode}`;
+    const chCacheKey = `${bookId}:${chapterIndex}:${convertMode}`;
+
+    const initialTitle = knownMeta
+      ? convertStr(knownMeta.originalTitle || knownMeta.title || '載入中...')
+      : '正在串流載入書籍...';
+    document.getElementById('reader-book-title').textContent = initialTitle;
+
+    if (!state.chapterCache.has(chCacheKey) && !state.inMemoryBooks.has(bookId)) {
+      document.getElementById('chapter-main-title').textContent = '載入中...';
+      document.getElementById('chapter-body').innerHTML = '<p>正在開啟書籍...</p>';
+    }
 
     try {
       // 0. Check local IndexedDB offline cache first (zero Wi-Fi / Tailscale battery drain!)
@@ -4153,7 +4369,7 @@
         }
       }
 
-      // Load Book TOC first
+      // 1. Load TOC + initial chapter (instant cache hit OR single-round-trip /open)
       if (state.inMemoryBooks.has(bookId)) {
         const memBook = state.inMemoryBooks.get(bookId);
         state.currentBook = {
@@ -4169,10 +4385,42 @@
           }))
         };
       } else if (state.serverAvailable) {
-        const tocRes = await apiFetch(
-          `/api/books/${encodeURIComponent(bookId)}/toc?convert=${encodeURIComponent(state.settings.convertMode)}`
-        );
-        state.currentBook = tocRes.book;
+        const cachedToc = state.bookTocCache.get(tocCacheKey);
+        if (cachedToc) {
+          state.currentBook = cachedToc;
+        } else {
+          // Await matching hover-prefetch if already in flight
+          if (state.inFlightPrefetches.has(chCacheKey)) {
+            await state.inFlightPrefetches.get(chCacheKey).catch(() => {});
+          }
+          if (state.bookTocCache.has(tocCacheKey)) {
+            state.currentBook = state.bookTocCache.get(tocCacheKey);
+          } else {
+            try {
+              const openRes = await apiFetch(
+                `/api/books/${encodeURIComponent(bookId)}/open?chapter=${chapterIndex}&convert=${encodeURIComponent(convertMode)}`
+              );
+              if (openRes && openRes.ok && openRes.book) {
+                state.currentBook = openRes.book;
+                setLruCache(state.bookTocCache, tocCacheKey, openRes.book, 24);
+                if (openRes.chapter) {
+                  setLruCache(
+                    state.chapterCache,
+                    `${bookId}:${openRes.chapter.index}:${convertMode}`,
+                    openRes.chapter,
+                    64
+                  );
+                }
+              }
+            } catch (_) {
+              const tocRes = await apiFetch(
+                `/api/books/${encodeURIComponent(bookId)}/toc?convert=${encodeURIComponent(convertMode)}`
+              );
+              state.currentBook = tocRes.book;
+              setLruCache(state.bookTocCache, tocCacheKey, tocRes.book, 24);
+            }
+          }
+        }
       } else if (bookId.startsWith('webdav_direct_')) {
         const bookMeta = state.books.find((b) => b.id === bookId);
         if (!bookMeta) throw new Error('找不到 WebDAV 書籍項目');
@@ -4213,8 +4461,10 @@
       );
 
       await loadAndRenderChapter(chapterIndex, targetScrollPercent);
-      renderDrawerToc();
-      renderDrawerBookmarks();
+      requestAnimationFrame(() => {
+        renderDrawerToc();
+        renderDrawerBookmarks();
+      });
     } catch (err) {
       showToast(`讀取失敗：${err.message}`);
       closeReaderView();
@@ -4412,12 +4662,205 @@
 
     const isSpaceNext = key === ' ' && !e.shiftKey;
     const isSpacePrev = key === ' ' && Boolean(e.shiftKey);
+    const isEnterNext = key === 'Enter' || code === 'Enter' || code === 'NumpadEnter';
+    const isBackspacePrev = key === 'Backspace' || code === 'Backspace';
 
     if (isVolDown) return { direction: 'next', isVolumeKey: true };
     if (isVolUp) return { direction: 'prev', isVolumeKey: true };
-    if (isPgDown || isSpaceNext || key === 'ArrowDown') return { direction: 'next', isVolumeKey: false };
-    if (isPgUp || isSpacePrev || key === 'ArrowUp') return { direction: 'prev', isVolumeKey: false };
+    if (isPgDown || isSpaceNext || isEnterNext || key === 'ArrowDown') {
+      return { direction: 'next', isVolumeKey: false };
+    }
+    if (isPgUp || isSpacePrev || isBackspacePrev || key === 'ArrowUp') {
+      return { direction: 'prev', isVolumeKey: false };
+    }
     return null;
+  }
+
+  function formatGamepadInputLabel(inputCode) {
+    const map = {
+      'GP:BTN:0': '手把 A 鍵',
+      'GP:BTN:1': '手把 B 鍵',
+      'GP:BTN:2': '手把 X 鍵',
+      'GP:BTN:3': '手把 Y 鍵',
+      'GP:BTN:4': '手把 L1 鍵',
+      'GP:BTN:5': '手把 R1 鍵',
+      'GP:BTN:6': '手把 L2 鍵',
+      'GP:BTN:7': '手把 R2 鍵',
+      'GP:BTN:8': '手把 Select (-) 鍵',
+      'GP:BTN:9': '手把 Start (+) 鍵',
+      'GP:BTN:12': '手把 十字鍵 ↑',
+      'GP:BTN:13': '手把 十字鍵 ↓',
+      'GP:BTN:14': '手把 十字鍵 ←',
+      'GP:BTN:15': '手把 十字鍵 →',
+      'GP:BTN:16': '手把 Home 鍵',
+      'GP:BTN:17': '手把 截圖鍵',
+      'GP:AXIS:UP': '手把 搖桿/十字 ↑',
+      'GP:AXIS:DOWN': '手把 搖桿/十字 ↓',
+      'GP:AXIS:LEFT': '手把 搖桿/十字 ←',
+      'GP:AXIS:RIGHT': '手把 搖桿/十字 →'
+    };
+    return map[inputCode] || inputCode;
+  }
+
+  function matchesGamepadBindingToken(inputCode, savedToken) {
+    if (!savedToken || !inputCode) return false;
+    const [sCode = ''] = String(savedToken).split('|');
+    return sCode === inputCode;
+  }
+
+  function resolve8BitDoMicroAction(inputCode, options = {}) {
+    const {
+      gripMode = 'standard',
+      turnerMode = 'page',
+      isComic = false,
+      comicDirection = 'rtl',
+      isVertical = false,
+      nextBinding = '',
+      prevBinding = ''
+    } = options;
+
+    if (matchesGamepadBindingToken(inputCode, nextBinding)) return 'next';
+    if (matchesGamepadBindingToken(inputCode, prevBinding)) return 'prev';
+
+    const swapped = turnerMode === 'swapped';
+    const invertAction = (act) => (swapped ? (act === 'next' ? 'prev' : 'next') : act);
+
+    if (inputCode === 'GP:BTN:14' || inputCode === 'GP:AXIS:LEFT') {
+      if (turnerMode === 'chapter') {
+        return (isComic && comicDirection === 'rtl') || isVertical ? 'nextChapter' : 'prevChapter';
+      }
+      const naturalNext = (isComic && comicDirection === 'rtl') || isVertical;
+      return invertAction(naturalNext ? 'next' : 'prev');
+    }
+    if (inputCode === 'GP:BTN:15' || inputCode === 'GP:AXIS:RIGHT') {
+      if (turnerMode === 'chapter') {
+        return (isComic && comicDirection === 'rtl') || isVertical ? 'prevChapter' : 'nextChapter';
+      }
+      const naturalNext = (isComic && comicDirection === 'rtl') || isVertical;
+      return invertAction(naturalNext ? 'prev' : 'next');
+    }
+
+    if (gripMode === 'right_hand') {
+      if (['GP:BTN:0', 'GP:BTN:1', 'GP:BTN:5', 'GP:BTN:13', 'GP:AXIS:DOWN'].includes(inputCode)) {
+        return invertAction('next');
+      }
+      if (
+        ['GP:BTN:2', 'GP:BTN:3', 'GP:BTN:7', 'GP:BTN:4', 'GP:BTN:6', 'GP:BTN:12', 'GP:AXIS:UP'].includes(
+          inputCode
+        )
+      ) {
+        return invertAction('prev');
+      }
+    } else if (gripMode === 'left_hand') {
+      if (
+        ['GP:BTN:4', 'GP:BTN:13', 'GP:AXIS:DOWN', 'GP:BTN:0', 'GP:BTN:5', 'GP:BTN:7'].includes(
+          inputCode
+        )
+      ) {
+        return invertAction('next');
+      }
+      if (['GP:BTN:6', 'GP:BTN:12', 'GP:AXIS:UP', 'GP:BTN:1'].includes(inputCode)) {
+        return invertAction('prev');
+      }
+    } else {
+      if (['GP:BTN:0', 'GP:BTN:5', 'GP:BTN:7', 'GP:BTN:13', 'GP:AXIS:DOWN'].includes(inputCode)) {
+        return invertAction('next');
+      }
+      if (['GP:BTN:1', 'GP:BTN:4', 'GP:BTN:6', 'GP:BTN:12', 'GP:AXIS:UP'].includes(inputCode)) {
+        return invertAction('prev');
+      }
+      if (inputCode === 'GP:BTN:2') return 'fullscreen';
+      if (inputCode === 'GP:BTN:3') return 'autoflip';
+    }
+
+    if (inputCode === 'GP:BTN:8') return 'close';
+    if (inputCode === 'GP:BTN:9') return 'jump';
+    if (inputCode === 'GP:BTN:16' || inputCode === 'GP:BTN:17') return 'fullscreen';
+    return null;
+  }
+
+  let gamepadRafId = null;
+  const prevGamepadInputSet = new Set();
+  let lastGamepadFlipAt = 0;
+
+  function getConnectedGamepadsList() {
+    if (!navigator || typeof navigator.getGamepads !== 'function') return [];
+    try {
+      return Array.from(navigator.getGamepads() || []).filter(Boolean);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function updateGamepadStatusUI() {
+    const el = document.getElementById('micro-gamepad-status');
+    if (!el) return;
+    const pads = getConnectedGamepadsList();
+    if (pads.length > 0) {
+      const name = (pads[0].id || '8BitDo Micro / 藍牙手把').slice(0, 42);
+      el.innerHTML = `✅ 已連線手把：<strong style="color: var(--accent);">${escapeHtml(name)}</strong>（即插即用）`;
+    } else {
+      el.innerHTML =
+        '🕹️ 支援 8BitDo Micro <strong>D / S 手把模式</strong>即插即用，或 <strong>K 鍵盤模式</strong>學習綁定';
+    }
+  }
+
+  function startGamepadLoopIfNeeded() {
+    const pads = getConnectedGamepadsList();
+    updateGamepadStatusUI();
+    if (pads.length === 0) {
+      stopGamepadLoop();
+      return;
+    }
+    if (gamepadRafId !== null) return;
+    const step = () => {
+      const activePads = getConnectedGamepadsList();
+      if (activePads.length === 0) {
+        stopGamepadLoop();
+        updateGamepadStatusUI();
+        return;
+      }
+      const readerOpen = document.getElementById('reader-view')?.classList.contains('active');
+      if (readerOpen || state.learningTurnerTarget) {
+        const currentPressed = new Set();
+        for (const gp of activePads) {
+          (gp.buttons || []).forEach((btn, idx) => {
+            if (btn && (btn.pressed || (typeof btn.value === 'number' && btn.value > 0.55))) {
+              currentPressed.add(`GP:BTN:${idx}`);
+            }
+          });
+          const ax = gp.axes || [];
+          if (typeof ax[0] === 'number') {
+            if (ax[0] <= -0.65) currentPressed.add('GP:AXIS:LEFT');
+            else if (ax[0] >= 0.65) currentPressed.add('GP:AXIS:RIGHT');
+          }
+          if (typeof ax[1] === 'number') {
+            if (ax[1] <= -0.65) currentPressed.add('GP:AXIS:UP');
+            else if (ax[1] >= 0.65) currentPressed.add('GP:AXIS:DOWN');
+          }
+        }
+
+        for (const inputCode of currentPressed) {
+          if (!prevGamepadInputSet.has(inputCode)) {
+            if (typeof window.__handle8BitDoGamepadPress === 'function') {
+              window.__handle8BitDoGamepadPress(inputCode);
+            }
+          }
+        }
+        prevGamepadInputSet.clear();
+        currentPressed.forEach((k) => prevGamepadInputSet.add(k));
+      }
+      gamepadRafId = requestAnimationFrame(step);
+    };
+    gamepadRafId = requestAnimationFrame(step);
+  }
+
+  function stopGamepadLoop() {
+    if (gamepadRafId !== null) {
+      cancelAnimationFrame(gamepadRafId);
+      gamepadRafId = null;
+    }
+    prevGamepadInputSet.clear();
   }
 
   function evaluateComicScrollTrapDelta(scrollY, restY = 1000, threshold = 25, swapped = false) {
@@ -5335,6 +5778,36 @@
     bodyEl.appendChild(stage);
   }
 
+  function prefetchChapter(bookId, chIdx) {
+    if (
+      !bookId ||
+      chIdx === null ||
+      chIdx === undefined ||
+      chIdx < 0 ||
+      !state.serverAvailable ||
+      state.inMemoryBooks.has(bookId)
+    ) {
+      return;
+    }
+    const mode = state.settings.convertMode || 's2twp';
+    const key = `${bookId}:${chIdx}:${mode}`;
+    if (state.chapterCache.has(key) || state.inFlightPrefetches.has(key)) return;
+    const task = apiFetch(
+      `/api/books/${encodeURIComponent(bookId)}/chapter/${chIdx}?convert=${encodeURIComponent(mode)}`,
+      { timeoutMs: 12000 }
+    )
+      .then((res) => {
+        if (res && res.chapter) {
+          setLruCache(state.chapterCache, key, res.chapter, 64);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        state.inFlightPrefetches.delete(key);
+      });
+    state.inFlightPrefetches.set(key, task);
+  }
+
   async function loadAndRenderChapter(chapterIndex, targetScrollPercent = 0) {
     if (!state.currentBook) return;
     const bookId = state.currentBook.id;
@@ -5342,18 +5815,33 @@
       0,
       Math.min(chapterIndex, (state.currentBook.totalChapters || 1) - 1)
     );
-
-    document.getElementById('reader-chapter-subtitle').textContent = '章節串流讀取中...';
+    const convertMode = state.settings.convertMode || 's2twp';
+    const chCacheKey = `${bookId}:${clampedIndex}:${convertMode}`;
 
     let chapterData = null;
 
     if (state.serverAvailable && !state.inMemoryBooks.has(bookId)) {
-      const res = await apiFetch(
-        `/api/books/${encodeURIComponent(bookId)}/chapter/${clampedIndex}?convert=${encodeURIComponent(
-          state.settings.convertMode
-        )}`
-      );
-      chapterData = res.chapter;
+      if (state.chapterCache.has(chCacheKey)) {
+        chapterData = state.chapterCache.get(chCacheKey);
+      } else {
+        document.getElementById('reader-chapter-subtitle').textContent = '章節串流讀取中...';
+        if (state.inFlightPrefetches.has(chCacheKey)) {
+          await state.inFlightPrefetches.get(chCacheKey).catch(() => {});
+        }
+        if (state.chapterCache.has(chCacheKey)) {
+          chapterData = state.chapterCache.get(chCacheKey);
+        } else {
+          const res = await apiFetch(
+            `/api/books/${encodeURIComponent(bookId)}/chapter/${clampedIndex}?convert=${encodeURIComponent(
+              convertMode
+            )}`
+          );
+          chapterData = res.chapter;
+          if (chapterData) {
+            setLruCache(state.chapterCache, chCacheKey, chapterData, 64);
+          }
+        }
+      }
     } else if (state.inMemoryBooks.has(bookId)) {
       const memBook = state.inMemoryBooks.get(bookId);
       const rawCh = memBook.chapters[clampedIndex];
@@ -5541,7 +6029,8 @@
       `;
       bodyEl.appendChild(pdfWrapper);
     } else if (chapterData.blocks && Array.isArray(chapterData.blocks) && chapterData.blocks.length > 0) {
-      // 2. Rich EPUB blocks
+      // 2. Rich EPUB / AZW3 blocks (single DocumentFragment pass)
+      const frag = document.createDocumentFragment();
       chapterData.blocks.forEach((block) => {
         if (block.type === 'image' && block.src) {
           const fig = document.createElement('div');
@@ -5551,16 +6040,17 @@
           img.alt = block.alt || '';
           img.loading = 'lazy';
           fig.appendChild(img);
-          bodyEl.appendChild(fig);
+          frag.appendChild(fig);
         } else if (block.text) {
           if (block.type === 'heading' && block.text.trim() === displayChTitle.trim()) {
             return;
           }
           const el = document.createElement(block.type === 'heading' ? 'h3' : 'p');
           el.textContent = block.text;
-          bodyEl.appendChild(el);
+          frag.appendChild(el);
         }
       });
+      bodyEl.appendChild(frag);
     } else if (isPdf && (state.currentBook.totalWords || 0) === 0 && (chapterData.wordCount || 0) === 0) {
       // Scanned / Image-only PDF notice when user manually clicked Reflow/Raw
       const notice = document.createElement('div');
@@ -5579,28 +6069,34 @@
         });
       }
     } else if (pdfMode === 'raw') {
-      // 3. Raw Line-Break Mode (preserves original PDF/TXT line breaks without merging)
+      // 3. Raw Line-Break Mode (single DocumentFragment pass)
       const sourceText = chapterData.rawLineContent || chapterData.content || '';
       const rawLines = sourceText.split(/\n+/);
+      const frag = document.createDocumentFragment();
       rawLines.forEach((line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
         const p = document.createElement('p');
         p.textContent = trimmed;
-        bodyEl.appendChild(p);
+        frag.appendChild(p);
       });
+      bodyEl.appendChild(frag);
     } else {
-      // 4. Smart Reflow Mode (merges broken lines into natural paragraphs, detects sub-headings)
+      // 4. Smart Reflow Mode (skip heavy PDF reflow regexes for plain TXT/MOBI chapters)
       const rawText = chapterData.content || '';
-      const reflowedResult = reflowPdfTextClient(rawText, {
-        stripHeadersFooters: isPdf,
-        mergeBrokenLines: true
-      });
-      const paragraphs =
-        reflowedResult.paragraphs.length > 0
-          ? reflowedResult.paragraphs
-          : rawText.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+      const paragraphs = isPdf
+        ? (() => {
+            const reflowedResult = reflowPdfTextClient(rawText, {
+              stripHeadersFooters: true,
+              mergeBrokenLines: true
+            });
+            return reflowedResult.paragraphs.length > 0
+              ? reflowedResult.paragraphs
+              : rawText.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+          })()
+        : rawText.split(/\n+/).map((s) => s.trim()).filter(Boolean);
 
+      const frag = document.createDocumentFragment();
       paragraphs.forEach((para) => {
         const trimmed = para.trim();
         if (!trimmed) return;
@@ -5611,13 +6107,14 @@
         ) {
           const h3 = document.createElement('h3');
           h3.textContent = trimmed;
-          bodyEl.appendChild(h3);
+          frag.appendChild(h3);
         } else {
           const p = document.createElement('p');
           p.textContent = trimmed;
-          bodyEl.appendChild(p);
+          frag.appendChild(p);
         }
       });
+      bodyEl.appendChild(frag);
     }
 
     // Apply saved text highlights & render handwriting SVG strokes for this chapter
@@ -5669,7 +6166,10 @@
       setTimeout(() => {
         state.isRestoringScroll = false;
         scheduleProgressSync(true);
-      }, 150);
+        // Silently prefetch next & previous chapters for 0ms page-turn transitions
+        if (chapterData.nextIndex !== null) prefetchChapter(bookId, chapterData.nextIndex);
+        if (chapterData.prevIndex !== null) prefetchChapter(bookId, chapterData.prevIndex);
+      }, 60);
     });
   }
 
@@ -5678,28 +6178,45 @@
     if (state.readerFullscreen) {
       setReaderFullscreen(false, { silent: true });
     }
-    scheduleProgressSync();
+    const closingRecord =
+      state.currentBook && state.currentChapter
+        ? (() => {
+            scheduleProgressSync(false);
+            return state.progress[state.currentBook.id] || null;
+          })()
+        : null;
     if (syncTimeout) {
       clearTimeout(syncTimeout);
       syncTimeout = null;
     }
+
     hideSelectionPopover();
     revokeComicBlobUrls();
     state.currentComicPages = [];
     state.comicCurrentPage = 0;
     state.currentBook = null;
     state.currentChapter = null;
-    applyReaderSettingsToDOM();
+
     document.getElementById('reader-view').classList.remove('active');
     document.getElementById('reader-settings-popover').classList.remove('open');
     closeJumpPagePopover();
     closeDrawer();
     document.getElementById('library-view').style.display = 'block';
+    window.scrollTo({ top: state.libraryScrollY || 0, behavior: 'instant' });
+
+    applyReaderSettingsToDOM();
     renderLibrary();
+
+    requestAnimationFrame(() => {
+      const bodyEl = document.getElementById('chapter-body');
+      if (bodyEl) bodyEl.innerHTML = '';
+    });
+
     if (state.serverAvailable) {
-      pushCloudSync().then(() => {
+      pushCloudSync(closingRecord, { keepalive: true });
+      if (!state.books || state.books.length === 0) {
         loadLibrary(state.currentPage, true);
-      });
+      }
     }
   }
 
@@ -6391,6 +6908,21 @@
       b.classList.toggle('active', b.dataset.turnerOpt === turnerMode);
     });
 
+    const gripMode = s.microGripMode || 'standard';
+    document.querySelectorAll('[data-micro-grip-opt]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.microGripOpt === gripMode);
+    });
+    const gripLabel = document.getElementById('micro-grip-label');
+    if (gripLabel) {
+      gripLabel.textContent =
+        gripMode === 'right_hand'
+          ? '右手直握'
+          : gripMode === 'left_hand'
+          ? '左手直握'
+          : '標準橫握';
+    }
+    updateGamepadStatusUI();
+
     const turnerLabel = document.getElementById('turner-mode-label');
     if (turnerLabel) {
       turnerLabel.textContent =
@@ -6423,7 +6955,7 @@
       if (s.pageTurnerNextKey || s.pageTurnerPrevKey) {
         statusEl.textContent = `已綁定：下=[${getTurnerBindingLabel(s.pageTurnerNextKey)}] / 上=[${getTurnerBindingLabel(s.pageTurnerPrevKey)}]`;
       } else {
-        statusEl.textContent = '自訂按鍵：尚未綁定（預設支援 PgUp/PgDn/方向鍵/空白/音量鍵）';
+        statusEl.textContent = '自訂按鍵：尚未綁定（預設支援 PgUp/PgDn/方向鍵/空白/Enter/音量鍵）';
       }
     }
 
@@ -6996,6 +7528,66 @@
       }
     };
 
+    window.__handle8BitDoGamepadPress = (inputCode) => {
+      if (state.learningTurnerTarget) {
+        const label = formatGamepadInputLabel(inputCode);
+        const token = `${inputCode}|${inputCode}|0|${label}`;
+        if (state.learningTurnerTarget === 'next') {
+          state.settings.pageTurnerNextKey = token;
+          showToast(`✅ 已配對 8BitDo「下一頁」：${label}`);
+        } else {
+          state.settings.pageTurnerPrevKey = token;
+          showToast(`✅ 已配對 8BitDo「上一頁」：${label}`);
+        }
+        state.learningTurnerTarget = null;
+        updateEinkAndTurnerUI();
+        pushCloudSync();
+        return;
+      }
+
+      if (!document.getElementById('reader-view')?.classList.contains('active')) return;
+      const now = Date.now();
+      if (now - lastGamepadFlipAt < 160) return;
+      lastGamepadFlipAt = now;
+
+      const action = resolve8BitDoMicroAction(inputCode, {
+        gripMode: state.settings.microGripMode || 'standard',
+        turnerMode: state.settings.pageTurnerMode || 'page',
+        isComic: isComicBookActive(),
+        comicDirection: state.settings.comicDirection || 'rtl',
+        isVertical: isVerticalMode(),
+        nextBinding: state.settings.pageTurnerNextKey,
+        prevBinding: state.settings.pageTurnerPrevKey
+      });
+      if (!action) return;
+
+      if (action === 'next' || action === 'prev') {
+        triggerTurnerAction(action);
+      } else if (action === 'nextChapter') {
+        if (
+          state.currentChapter?.nextIndex !== null &&
+          state.currentChapter?.nextIndex !== undefined
+        ) {
+          loadAndRenderChapter(state.currentChapter.nextIndex, 0);
+        }
+      } else if (action === 'prevChapter') {
+        if (
+          state.currentChapter?.prevIndex !== null &&
+          state.currentChapter?.prevIndex !== undefined
+        ) {
+          loadAndRenderChapter(state.currentChapter.prevIndex, 0);
+        }
+      } else if (action === 'fullscreen') {
+        toggleReaderFullscreen();
+      } else if (action === 'autoflip') {
+        toggleAutoFlip();
+      } else if (action === 'jump') {
+        toggleJumpPagePopover();
+      } else if (action === 'close') {
+        closeReaderView();
+      }
+    };
+
     window.addEventListener('keydown', (e) => {
       // 1. Custom Bluetooth Page-Turner Key Learning Mode
       if (state.learningTurnerTarget) {
@@ -7046,6 +7638,29 @@
         return;
       }
 
+      // 2. Check Custom Learned Bluetooth Page-Turner / 8BitDo Micro Bindings first (takes priority over letter hotkeys)
+      const isBluetoothRepeat = Boolean(e.repeat) && (isComicPagedMode() || isEinkActive());
+      if (matchesTurnerBinding(e, state.settings.pageTurnerNextKey)) {
+        e.preventDefault();
+        if (isBluetoothRepeat) return;
+        const nowTs = Date.now();
+        if (state._lastTurnerAction === 'next' && nowTs - (state._lastTurnerKeyTs || 0) < 75 && (isComicPagedMode() || isEinkActive())) return;
+        state._lastTurnerAction = 'next';
+        state._lastTurnerKeyTs = nowTs;
+        triggerTurnerAction('next');
+        return;
+      }
+      if (matchesTurnerBinding(e, state.settings.pageTurnerPrevKey)) {
+        e.preventDefault();
+        if (isBluetoothRepeat) return;
+        const nowTs = Date.now();
+        if (state._lastTurnerAction === 'prev' && nowTs - (state._lastTurnerKeyTs || 0) < 75 && (isComicPagedMode() || isEinkActive())) return;
+        state._lastTurnerAction = 'prev';
+        state._lastTurnerKeyTs = nowTs;
+        triggerTurnerAction('prev');
+        return;
+      }
+
       if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         toggleReaderFullscreen();
@@ -7064,31 +7679,24 @@
         return;
       }
 
-      // 2. Check Custom Learned Bluetooth Page-Turner Bindings first
-      if (matchesTurnerBinding(e, state.settings.pageTurnerNextKey)) {
-        e.preventDefault();
-        triggerTurnerAction('next');
-        return;
-      }
-      if (matchesTurnerBinding(e, state.settings.pageTurnerPrevKey)) {
-        e.preventDefault();
-        triggerTurnerAction('prev');
-        return;
-      }
-
       const turnerMode = state.settings.pageTurnerMode || 'page';
       const swapped = turnerMode === 'swapped';
 
-      // 3. Universal Page-Turner Keys (PageDown/Up, Space, Volume keys, Media keys, Up/Down arrows)
+      // 3. Universal Page-Turner Keys (PageDown/Up, Space, Enter/Backspace, Volume keys, Media keys, Up/Down arrows)
       const matchedKey = classifyPageTurnerKey(e);
       if (matchedKey) {
         if (matchedKey.isVolumeKey && isComicBookActive() && state.settings.comicVolumeFlip === false) {
           return;
         }
         e.preventDefault();
+        if (isBluetoothRepeat) return;
         const action = swapped
           ? (matchedKey.direction === 'next' ? 'prev' : 'next')
           : matchedKey.direction;
+        const nowTs = Date.now();
+        if (state._lastTurnerAction === action && nowTs - (state._lastTurnerKeyTs || 0) < 75 && (isComicPagedMode() || isEinkActive())) return;
+        state._lastTurnerAction = action;
+        state._lastTurnerKeyTs = nowTs;
         triggerTurnerAction(action);
         return;
       }
@@ -7142,6 +7750,27 @@
 
         const goNext = swapped ? e.key === 'ArrowLeft' : e.key === 'ArrowRight';
         triggerTurnerAction(goNext ? 'next' : 'prev');
+      }
+    });
+
+    // EinkBro / Android WebView guard: Space/Enter keyup on 8BitDo Micro K-mode must not activate focused toolbar buttons
+    document.addEventListener('keyup', (e) => {
+      if (!document.getElementById('reader-view').classList.contains('active')) return;
+      if (state.learningTurnerTarget) return;
+      const targetEl = e.target && typeof e.target.closest === 'function' ? e.target : null;
+      if (targetEl && targetEl.closest('input, textarea, select, [contenteditable="true"], .modal-overlay.open, .settings-popover.open, .jump-page-popover.open')) return;
+      if (e.key === ' ' || e.key === 'Spacebar' || e.key === 'Enter') {
+        const isBoundTurner =
+          matchesTurnerBinding(e, state.settings.pageTurnerNextKey) ||
+          matchesTurnerBinding(e, state.settings.pageTurnerPrevKey) ||
+          Boolean(classifyPageTurnerKey(e));
+        if (isBoundTurner) {
+          e.preventDefault();
+          const activeEl = document.activeElement;
+          if (activeEl && activeEl.tagName === 'BUTTON' && activeEl.closest('#reader-topbar, #comic-pager-bar, #fullscreen-floating-hud')) {
+            activeEl.blur();
+          }
+        }
       }
     });
 
@@ -8311,6 +8940,30 @@
       });
     });
 
+    document.querySelectorAll('[data-micro-grip-opt]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.settings.microGripMode = btn.dataset.microGripOpt || 'standard';
+        applyReaderSettingsToDOM();
+        pushCloudSync();
+        const desc =
+          state.settings.microGripMode === 'right_hand'
+            ? '右手直握 (A/B/R1 下一頁，X/Y/R2 上一頁)'
+            : state.settings.microGripMode === 'left_hand'
+            ? '左手直握 (L1/↓ 下一頁，L2/↑ 上一頁)'
+            : '標準橫握 (A/R1/R2/↓ 下一頁，B/L1/L2/↑ 上一頁)';
+        showToast(`✋ 8BitDo Micro 握法：${desc}`);
+      });
+    });
+
+    window.addEventListener('gamepadconnected', (e) => {
+      startGamepadLoopIfNeeded();
+      const name = (e?.gamepad?.id || '8BitDo Micro').slice(0, 32);
+      showToast(`🎮 已偵測到手把連線：${name}（D/S 模式可直接翻頁）`);
+    });
+    window.addEventListener('gamepaddisconnected', () => {
+      startGamepadLoopIfNeeded();
+    });
+
     const learnNextBtn = document.getElementById('learn-turner-next-btn');
     if (learnNextBtn) {
       learnNextBtn.addEventListener('click', (e) => {
@@ -8318,7 +8971,8 @@
         state.learningTurnerTarget = state.learningTurnerTarget === 'next' ? null : 'next';
         updateEinkAndTurnerUI();
         if (state.learningTurnerTarget) {
-          showToast('請立即按下藍牙翻頁器的「下一頁」按鈕進行配對...');
+          startGamepadLoopIfNeeded();
+          showToast('請立即按下 8BitDo Micro / 藍牙翻頁器的「下一頁」按鈕進行配對...');
         }
       });
     }
@@ -8330,7 +8984,8 @@
         state.learningTurnerTarget = state.learningTurnerTarget === 'prev' ? null : 'prev';
         updateEinkAndTurnerUI();
         if (state.learningTurnerTarget) {
-          showToast('請立即按下藍牙翻頁器的「上一頁」按鈕進行配對...');
+          startGamepadLoopIfNeeded();
+          showToast('請立即按下 8BitDo Micro / 藍牙翻頁器的「上一頁」按鈕進行配對...');
         }
       });
     }
@@ -8589,6 +9244,7 @@
             title: convertStr(memBook.originalTitle),
             folder: convertStr(memBook.originalFolder)
           });
+          applyFolderEntriesToState(buildSortedFoldersListClient(state.books));
 
           closeModals();
           fileInput.value = '';
@@ -8938,6 +9594,8 @@
     if ('serviceWorker' in navigator && window.isSecureContext) {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
     }
+    hydrateLibrarySnapshot();
+    startGamepadLoopIfNeeded();
     refreshOfflineCatalog()
       .then(() => {
         renderStatusFilterTabs();

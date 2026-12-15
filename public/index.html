@@ -11,7 +11,8 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;500;600;700&family=Noto+Serif+TC:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;500;600;700&family=Noto+Serif+TC:wght@500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;500;600;700&family=Noto+Serif+TC:wght@500;600;700&display=swap" rel="stylesheet" /></noscript>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body data-theme="sepia">
@@ -714,20 +715,33 @@
         </label>
 
         <div class="setting-label">
-          <span>🎮 藍牙翻頁器 / 鍵盤按鍵配置</span>
-          <span id="turner-mode-label" style="font-size: 0.74rem; color: var(--accent);">標準頁內翻頁</span>
+          <span>🎮 8BitDo Micro / 藍牙翻頁器配置</span>
+          <span id="turner-mode-label" style="font-size: 0.74rem; color: var(--accent);">標準雙鍵</span>
         </div>
-        <div class="segmented-group">
-          <button type="button" class="segmented-btn active" data-turner-opt="page" title="→ / ↓ / PageDown / 空白鍵 翻下一頁，章末自動接下一章">標準雙鍵</button>
-          <button type="button" class="segmented-btn" data-turner-opt="swapped" title="左手握持翻頁器或上下鍵相反時使用">反轉對調</button>
+        <div id="micro-gamepad-status" style="font-size: 0.72rem; color: var(--text-secondary); margin-bottom: 0.45rem; padding: 0.35rem 0.55rem; border-radius: 6px; background: var(--bg-subtle); border: 1px solid var(--border-subtle);">
+          🕹️ 支援 8BitDo Micro <strong>D / S 手把模式</strong>即插即用，或 <strong>K 鍵盤模式</strong>學習綁定
+        </div>
+        <div class="segmented-group" style="margin-bottom: 0.5rem;">
+          <button type="button" class="segmented-btn active" data-turner-opt="page" title="標準翻頁方向，章末自動接下一章">標準雙鍵</button>
+          <button type="button" class="segmented-btn" data-turner-opt="swapped" title="上下/前後鍵反轉對調">反轉對調</button>
           <button type="button" class="segmented-btn" data-turner-opt="chapter" title="左右方向鍵直接切換上一章 / 下一章">切換整章</button>
         </div>
 
+        <div class="setting-label" style="margin-top: 0.4rem;">
+          <span>✋ 8BitDo Micro 握持握法 (D / S 模式)</span>
+          <span id="micro-grip-label" style="font-size: 0.72rem; color: var(--accent);">標準橫握</span>
+        </div>
+        <div class="segmented-group" style="margin-bottom: 0.55rem;">
+          <button type="button" class="segmented-btn active" data-micro-grip-opt="standard" title="A / R1 / R2 / ↓ 下一頁；B / L1 / L2 / ↑ 上一頁；X 全螢幕；Y 自動翻頁；Start 跳頁；Select 關書">標準橫握</button>
+          <button type="button" class="segmented-btn" data-micro-grip-opt="right_hand" title="單手右手直握：A / B / R1 / ↓ 下一頁；X / Y / R2 / ↑ 上一頁">右手直握</button>
+          <button type="button" class="segmented-btn" data-micro-grip-opt="left_hand" title="單手左手直握：L1 / ↓ / → 下一頁；L2 / ↑ / ← 上一頁">左手直握</button>
+        </div>
+
         <div class="turner-learn-grid">
-          <button type="button" id="learn-turner-next-btn" class="btn turner-learn-btn" title="點擊後按下藍牙翻頁器的「下一頁」按鈕即可自動配對記憶">
+          <button type="button" id="learn-turner-next-btn" class="btn turner-learn-btn" title="點擊後按下 8BitDo Micro 或藍牙翻頁器的「下一頁」按鈕即可自動配對（同時支援手把鍵與鍵盤鍵）">
             🎯 配對下一頁鍵
           </button>
-          <button type="button" id="learn-turner-prev-btn" class="btn turner-learn-btn" title="點擊後按下藍牙翻頁器的「上一頁」按鈕即可自動配對記憶">
+          <button type="button" id="learn-turner-prev-btn" class="btn turner-learn-btn" title="點擊後按下 8BitDo Micro 或藍牙翻頁器的「上一頁」按鈕即可自動配對（同時支援手把鍵與鍵盤鍵）">
             🎯 配對上一頁鍵
           </button>
         </div>
@@ -735,8 +749,8 @@
           <span id="turner-keys-status" style="font-size: 0.72rem; color: var(--text-secondary);">自訂按鍵：尚未綁定</span>
           <button type="button" id="reset-turner-keys-btn" class="btn" style="padding: 0.16rem 0.45rem; font-size: 0.7rem;">清除綁定</button>
         </div>
-        <div class="form-hint" style="margin-top: 0.35rem; font-size: 0.71rem;">
-          💡 EinkBro 可開啟「音量鍵翻頁」，或配對任意藍牙翻頁器（支援 PgUp/PgDn/方向鍵/Enter/音量鍵/媒體鍵學習）。
+        <div class="form-hint" style="margin-top: 0.35rem; font-size: 0.71rem; line-height: 1.45;">
+          💡 <strong>8BitDo Micro 建議</strong>：切至 <code>D</code> 或 <code>S</code> 模式免軟體即可直連（<code>X</code> 全螢幕、<code>Y</code> 自動翻頁、<code>+</code> 跳頁、<code>-</code> 關書回書庫）；若用 <code>K</code> 模式建議設為 <code>PgDn/PgUp/Enter/方向鍵</code>，已內建防連發誤觸。
         </div>
       </div>
     </aside>

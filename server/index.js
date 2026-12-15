@@ -3,6 +3,7 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const {
   convertText,
   compileBooleanQuery,
@@ -46,13 +47,99 @@ const SYNC_FILE = path.join(DATA_DIR, 'sync_store.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'nas_config.json');
 
 app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.static(path.join(__dirname, '..', 'public')));
 
-// In-memory LRU cache for parsed books (max 12 books in RAM)
-const MAX_CACHE_ITEMS = 12;
+// Built-in zero-dependency Gzip compression middleware (cuts JSON/JS/CSS transfer size by ~80%)
+const staticGzipCache = new Map();
+app.use((req, res, next) => {
+  const acceptEnc = req.headers['accept-encoding'] || '';
+  if (!acceptEnc.includes('gzip') || req.method === 'HEAD') {
+    return next();
+  }
+  const urlPath = req.path || '';
+  if (urlPath.endsWith('/raw') || urlPath.includes('/asset/')) {
+    return next();
+  }
+
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    const jsonStr = JSON.stringify(body);
+    if (jsonStr.length < 1024) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.send(jsonStr);
+    }
+    zlib.gzip(Buffer.from(jsonStr, 'utf8'), { level: 1 }, (err, compressed) => {
+      if (err) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        return res.send(jsonStr);
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      return res.send(compressed);
+    });
+    return res;
+  };
+  next();
+});
+
+// Pre-compressed static file handler for public/*.js, *.css, *.html, *.json
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const STATIC_MIME_MAP = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml'
+};
+app.use((req, res, next) => {
+  if (req.method !== 'GET' || req.path.startsWith('/api/')) return next();
+  const rel = req.path === '/' ? 'index.html' : req.path.replace(/^\/+/, '');
+  const fullPath = path.join(PUBLIC_DIR, rel);
+  if (!fullPath.startsWith(PUBLIC_DIR)) return next();
+  const ext = path.extname(fullPath).toLowerCase();
+  const mime = STATIC_MIME_MAP[ext];
+  if (!mime) return next();
+  const acceptEnc = req.headers['accept-encoding'] || '';
+  if (!acceptEnc.includes('gzip')) return next();
+
+  fs.stat(fullPath, (statErr, st) => {
+    if (statErr || !st.isFile()) return next();
+    const cacheKey = `${fullPath}:${st.mtimeMs}:${st.size}`;
+    let gzipBuf = staticGzipCache.get(cacheKey);
+    const sendGz = (buf) => {
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader(
+        'Cache-Control',
+        rel.startsWith('vendor/') ? 'public, max-age=86400' : 'public, max-age=60, must-revalidate'
+      );
+      res.send(buf);
+    };
+    if (gzipBuf) return sendGz(gzipBuf);
+    fs.readFile(fullPath, (readErr, rawBuf) => {
+      if (readErr) return next();
+      if (rawBuf.length < 512) return next();
+      zlib.gzip(rawBuf, { level: 6 }, (gzErr, gzBuf) => {
+        if (gzErr) return next();
+        if (staticGzipCache.size > 40) staticGzipCache.clear();
+        staticGzipCache.set(cacheKey, gzBuf);
+        sendGz(gzBuf);
+      });
+    });
+  });
+});
+
+app.use(express.json({ limit: '50mb' }));
+app.use(express.static(PUBLIC_DIR, { maxAge: 60000 }));
+
+// In-memory LRU caches for parsed books & pre-converted TOC/chapters
+const MAX_CACHE_ITEMS = 24;
 const parsedBookCache = new Map();
 const rawBufferCache = new Map();
+const convertedTocCache = new Map();
+const convertedChapterCache = new Map();
+const inFlightParsePromises = new Map();
 
 function setCache(map, key, value, maxItems = MAX_CACHE_ITEMS) {
   if (map.has(key)) map.delete(key);
@@ -95,21 +182,37 @@ function saveNasConfig(newCfg) {
 }
 
 /**
- * Load & save multi-device reading synchronization store
+ * Load & save multi-device reading synchronization store (in-memory cached + async disk flush)
  */
+let cachedSyncStore = null;
+let cachedSyncMtimeMs = 0;
+
 function loadSyncStore() {
-  if (fs.existsSync(SYNC_FILE)) {
-    try {
-      return JSON.parse(fs.readFileSync(SYNC_FILE, 'utf8'));
-    } catch (_) {
-      return { profiles: {} };
+  try {
+    if (fs.existsSync(SYNC_FILE)) {
+      const st = fs.statSync(SYNC_FILE);
+      if (cachedSyncStore && st.mtimeMs === cachedSyncMtimeMs) {
+        return cachedSyncStore;
+      }
+      cachedSyncStore = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf8'));
+      cachedSyncMtimeMs = st.mtimeMs;
+      return cachedSyncStore;
     }
-  }
-  return { profiles: {} };
+  } catch (_) {}
+  cachedSyncStore = cachedSyncStore || { profiles: {} };
+  return cachedSyncStore;
 }
 
 function saveSyncStore(store) {
-  fs.writeFileSync(SYNC_FILE, JSON.stringify(store, null, 2), 'utf8');
+  cachedSyncStore = store;
+  const payload = JSON.stringify(store, null, 2);
+  fs.promises
+    .writeFile(SYNC_FILE, payload, 'utf8')
+    .then(() => fs.promises.stat(SYNC_FILE))
+    .then((st) => {
+      cachedSyncMtimeMs = st.mtimeMs;
+    })
+    .catch(() => {});
 }
 
 function getProfileData(store, syncKey = 'default') {
@@ -262,7 +365,7 @@ function scanLocalNovels(dir, baseDir = dir, results = []) {
   return results;
 }
 
-async function scanLocalNovelsAsync(baseDir) {
+async function scanLocalNovelsAsync(baseDir, outFolderMtimes = null) {
   const results = [];
   if (!fs.existsSync(baseDir)) return results;
 
@@ -276,6 +379,15 @@ async function scanLocalNovelsAsync(baseDir) {
       entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch (_) {
       continue;
+    }
+
+    if (outFolderMtimes) {
+      try {
+        const dirStat = await fs.promises.stat(dir);
+        const relDir = path.relative(baseDir, dir).split(path.sep).join('/');
+        const folderKey = !relDir || relDir === '.' ? '未分類書庫' : relDir;
+        outFolderMtimes[folderKey] = Math.max(outFolderMtimes[folderKey] || 0, dirStat.mtimeMs || 0);
+      } catch (_) {}
     }
 
     for (const entry of entries) {
@@ -311,24 +423,33 @@ async function scanLocalNovelsAsync(baseDir) {
 async function getParsedBook(bookId, customWebdavHeader = null) {
   const { source, relativePath } = decodeBookId(bookId);
 
-  let buffer;
   let mtimeKey = '';
+  let fullPath = '';
+  let webdavCfg = null;
 
   if (source === 'local') {
     const safeRel = path.normalize(relativePath).replace(/^(\.\.(\/|\\|$))+/, '');
-    const fullPath = path.join(NOVELS_DIR, safeRel);
-    if (!fullPath.startsWith(NOVELS_DIR) || !fs.existsSync(fullPath)) {
+    fullPath = path.join(NOVELS_DIR, safeRel);
+    if (!fullPath.startsWith(NOVELS_DIR)) {
       throw new Error('找不到指定的小說檔案');
     }
-    const stat = fs.statSync(fullPath);
+    let stat;
+    try {
+      stat = await fs.promises.stat(fullPath);
+    } catch (_) {
+      throw new Error('找不到指定的小說檔案');
+    }
     mtimeKey = `${bookId}:${stat.mtimeMs}:${stat.size}`;
     if (parsedBookCache.has(mtimeKey)) {
-      return { parsed: parsedBookCache.get(mtimeKey), buffer: rawBufferCache.get(mtimeKey) };
+      return {
+        parsed: parsedBookCache.get(mtimeKey),
+        buffer: rawBufferCache.get(mtimeKey),
+        mtimeKey
+      };
     }
-    buffer = fs.readFileSync(fullPath);
   } else if (source === 'webdav') {
     const cfg = customWebdavHeader || loadNasConfig();
-    const webdavCfg = {
+    webdavCfg = {
       url: cfg.webdavUrl || cfg.url,
       username: cfg.webdavUsername || cfg.username,
       password: cfg.webdavPassword || cfg.password,
@@ -336,33 +457,61 @@ async function getParsedBook(bookId, customWebdavHeader = null) {
     };
     mtimeKey = `${bookId}:webdav`;
     if (parsedBookCache.has(mtimeKey)) {
-      return { parsed: parsedBookCache.get(mtimeKey), buffer: rawBufferCache.get(mtimeKey) };
+      return {
+        parsed: parsedBookCache.get(mtimeKey),
+        buffer: rawBufferCache.get(mtimeKey),
+        mtimeKey
+      };
     }
-    buffer = await fetchWebdavFileBuffer(webdavCfg, relativePath);
   } else {
     throw new Error('不支援的檔案來源');
   }
 
-  const ext = path.extname(relativePath).toLowerCase();
-  let parsed;
-  if (ext === '.epub') {
-    parsed = parseEpubBuffer(buffer, path.basename(relativePath), bookId);
-  } else if (ext === '.cbz') {
-    parsed = parseCbzBuffer(buffer, path.basename(relativePath), bookId);
-  } else if (ext === '.pdf') {
-    parsed = await parsePdfBuffer(buffer, path.basename(relativePath), bookId);
-  } else if (ext === '.mobi' || ext === '.azw3' || ext === '.azw') {
-    parsed = parseMobiBuffer(buffer, path.basename(relativePath), bookId);
-  } else {
-    parsed = parseTxtBuffer(buffer, path.basename(relativePath));
+  if (inFlightParsePromises.has(mtimeKey)) {
+    return await inFlightParsePromises.get(mtimeKey);
   }
 
-  setCache(parsedBookCache, mtimeKey, parsed);
-  if (ext === '.epub' || ext === '.pdf' || ext === '.cbz' || ext === '.mobi' || ext === '.azw3' || ext === '.azw') {
-    setCache(rawBufferCache, mtimeKey, buffer, 8);
-  }
+  const parseTask = (async () => {
+    const buffer =
+      source === 'local'
+        ? await fs.promises.readFile(fullPath)
+        : await fetchWebdavFileBuffer(webdavCfg, relativePath);
 
-  return { parsed, buffer };
+    const ext = path.extname(relativePath).toLowerCase();
+    let parsed;
+    if (ext === '.epub') {
+      parsed = parseEpubBuffer(buffer, path.basename(relativePath), bookId);
+    } else if (ext === '.cbz') {
+      parsed = parseCbzBuffer(buffer, path.basename(relativePath), bookId);
+    } else if (ext === '.pdf') {
+      parsed = await parsePdfBuffer(buffer, path.basename(relativePath), bookId);
+    } else if (ext === '.mobi' || ext === '.azw3' || ext === '.azw') {
+      parsed = parseMobiBuffer(buffer, path.basename(relativePath), bookId);
+    } else {
+      parsed = parseTxtBuffer(buffer, path.basename(relativePath));
+    }
+
+    setCache(parsedBookCache, mtimeKey, parsed);
+    if (
+      ext === '.epub' ||
+      ext === '.pdf' ||
+      ext === '.cbz' ||
+      ext === '.mobi' ||
+      ext === '.azw3' ||
+      ext === '.azw'
+    ) {
+      setCache(rawBufferCache, mtimeKey, buffer, 10);
+    }
+
+    return { parsed, buffer, mtimeKey };
+  })();
+
+  inFlightParsePromises.set(mtimeKey, parseTask);
+  try {
+    return await parseTask;
+  } finally {
+    inFlightParsePromises.delete(mtimeKey);
+  }
 }
 
 /**
@@ -399,9 +548,80 @@ app.get('/api/health', (req, res) => {
 
 // Global cached file index for high-speed response with 50,000+ novels
 let cachedNovelsIndex = null;
+let cachedFolderMtimes = {};
 let lastScanTime = 0;
 let activeScanPromise = null;
 const SCAN_CACHE_TTL_MS = 30 * 60 * 1000; // Refresh index in background every 30 minutes
+
+function parseTimestampMs(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (!val) return 0;
+  const ms = Date.parse(val);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function buildSortedFoldersList(items, dirMtimes = {}) {
+  const statsMap = new Map();
+  for (const item of items || []) {
+    const folder = item.originalFolder || item.folder || '未分類書庫';
+    let entry = statsMap.get(folder);
+    if (!entry) {
+      entry = {
+        folder,
+        count: 0,
+        lastModified: parseTimestampMs(dirMtimes[folder])
+      };
+      statsMap.set(folder, entry);
+    }
+    entry.count += 1;
+    const itemMs = parseTimestampMs(item.mtime);
+    if (itemMs > entry.lastModified) {
+      entry.lastModified = itemMs;
+    }
+  }
+
+  return Array.from(statsMap.values()).sort((a, b) => {
+    if (b.lastModified !== a.lastModified) {
+      return b.lastModified - a.lastModified;
+    }
+    if (b.count !== a.count) {
+      return b.count - a.count;
+    }
+    return a.folder.localeCompare(b.folder, 'zh-Hant');
+  });
+}
+
+async function refreshLocalFolderMtimes(localItems) {
+  if (!Array.isArray(localItems) || localItems.length === 0) return;
+  const uniqueFolders = new Set();
+  for (const item of localItems) {
+    if (item.source === 'local' && item.folder) {
+      uniqueFolders.add(item.folder);
+    }
+  }
+  if (uniqueFolders.size > 300) return;
+
+  let detectedNewerThanScan = false;
+  await Promise.all(
+    Array.from(uniqueFolders).map(async (folder) => {
+      const dirPath = folder === '未分類書庫' ? NOVELS_DIR : path.join(NOVELS_DIR, folder);
+      if (!dirPath.startsWith(NOVELS_DIR)) return;
+      try {
+        const st = await fs.promises.stat(dirPath);
+        if (st && st.mtimeMs) {
+          cachedFolderMtimes[folder] = st.mtimeMs;
+          if (lastScanTime > 0 && st.mtimeMs > lastScanTime) {
+            detectedNewerThanScan = true;
+          }
+        }
+      } catch (_) {}
+    })
+  );
+
+  if (detectedNewerThanScan) {
+    refreshNovelsIndexInBackground().catch(() => {});
+  }
+}
 
 function loadDiskIndexCache() {
   try {
@@ -427,7 +647,12 @@ function loadDiskIndexCache() {
           searchKey: item.searchKey || `${item.filename} ${item.folder} ${item.relativePath}`.toLowerCase()
         };
       });
+      cachedFolderMtimes =
+        raw.folderMtimes && typeof raw.folderMtimes === 'object' ? raw.folderMtimes : {};
       lastScanTime = raw.scannedAt || 0;
+      if (!raw.folderMtimes) {
+        refreshNovelsIndexInBackground().catch(() => {});
+      }
       console.log(`[Cache] Loaded ${cachedNovelsIndex.length} novels from disk index cache.`);
       return true;
     }
@@ -435,7 +660,7 @@ function loadDiskIndexCache() {
   return false;
 }
 
-function saveDiskIndexCache(items) {
+function saveDiskIndexCache(items, folderMtimes = cachedFolderMtimes) {
   try {
     const slimItems = items.map((item) => ({
       source: item.source,
@@ -451,6 +676,7 @@ function saveDiskIndexCache(items) {
       JSON.stringify({
         novelsDir: NOVELS_DIR,
         scannedAt: Date.now(),
+        folderMtimes,
         items: slimItems
       }),
       'utf8',
@@ -464,11 +690,13 @@ function refreshNovelsIndexInBackground() {
   activeScanPromise = (async () => {
     try {
       console.log(`[Cache] Async scanning novels directory: ${NOVELS_DIR}`);
-      const scanned = await scanLocalNovelsAsync(NOVELS_DIR);
+      const nextFolderMtimes = {};
+      const scanned = await scanLocalNovelsAsync(NOVELS_DIR, nextFolderMtimes);
       cachedNovelsIndex = scanned;
+      cachedFolderMtimes = nextFolderMtimes;
       lastScanTime = Date.now();
       console.log(`[Cache] Indexed ${cachedNovelsIndex.length} novels.`);
-      saveDiskIndexCache(scanned);
+      saveDiskIndexCache(scanned, nextFolderMtimes);
       return scanned;
     } finally {
       activeScanPromise = null;
@@ -535,11 +763,7 @@ app.get('/api/books', async (req, res) => {
       } catch (err) {}
     }
 
-    // Collect top folders and counts without looping entire list repeatedly
-    const folderCounts = {};
-    for (const item of allFiles) {
-      folderCounts[item.folder] = (folderCounts[item.folder] || 0) + 1;
-    }
+    await refreshLocalFolderMtimes(localFiles);
 
     // Filter books by folder, format, and boolean search first
     let filtered = allFiles;
@@ -624,6 +848,12 @@ app.get('/api/books', async (req, res) => {
       };
     });
 
+    const foldersList = buildSortedFoldersList(allFiles, cachedFolderMtimes);
+    const folderCounts = {};
+    for (const entry of foldersList) {
+      folderCounts[entry.folder] = entry.count;
+    }
+
     res.json({
       ok: true,
       total: totalCount,
@@ -632,6 +862,7 @@ app.get('/api/books', async (req, res) => {
       limit,
       totalPages: Math.ceil(totalCount / limit),
       folders: folderCounts,
+      foldersList,
       statusCounts: { pub: pubCounts, read: readCounts },
       novelsDir: NOVELS_DIR,
       books
@@ -640,6 +871,86 @@ app.get('/api/books', async (req, res) => {
     res.status(500).json({ ok: false, error: err.message });
   }
 });
+
+function buildConvertedBookToc(id, parsed, mtimeKey, convertMode) {
+  const cacheKey = `${mtimeKey}:${convertMode}`;
+  const cached = convertedTocCache.get(cacheKey);
+  if (cached) return cached;
+
+  const chapters = parsed.chapters.map((ch) => ({
+    index: ch.index,
+    title: convertText(ch.title, convertMode),
+    originalTitle: ch.title,
+    wordCount: ch.wordCount,
+    pageCount: ch.pageCount || null
+  }));
+
+  const book = {
+    id,
+    title: convertText(parsed.title, convertMode),
+    originalTitle: parsed.title,
+    author: convertText(parsed.author, convertMode),
+    description: convertText(parsed.description, convertMode),
+    format: parsed.format,
+    encoding: parsed.encoding,
+    isComic: Boolean(parsed.isComic),
+    comicPageCount: parsed.comicPageCount || null,
+    mangaRtl: parsed.mangaRtl !== undefined ? Boolean(parsed.mangaRtl) : true,
+    rawPdfUrl: parsed.rawPdfUrl || null,
+    pdfPageCount: parsed.pdfPageCount || null,
+    pdfReflowed: Boolean(parsed.pdfReflowed),
+    pdfReflowStats: parsed.pdfReflowStats || null,
+    totalChapters: parsed.totalChapters,
+    totalWords: parsed.totalWords,
+    chapters
+  };
+  setCache(convertedTocCache, cacheKey, book, 32);
+  return book;
+}
+
+function buildConvertedChapter(id, parsed, mtimeKey, chIdx, convertMode) {
+  const cacheKey = `${mtimeKey}:${chIdx}:${convertMode}`;
+  const cached = convertedChapterCache.get(cacheKey);
+  if (cached) return cached;
+
+  const chapter = parsed.chapters[chIdx];
+  const convertedContent = convertText(chapter.content, convertMode);
+  const convertedRawLineContent = chapter.rawLineContent
+    ? convertText(chapter.rawLineContent, convertMode)
+    : null;
+
+  let convertedBlocks = null;
+  if (chapter.blocks && Array.isArray(chapter.blocks)) {
+    convertedBlocks = chapter.blocks.map((b) => {
+      if (b.type === 'image') return b;
+      return {
+        ...b,
+        text: convertText(b.text, convertMode)
+      };
+    });
+  }
+
+  const payload = {
+    ok: true,
+    bookId: id,
+    bookTitle: convertText(parsed.title, convertMode),
+    totalChapters: parsed.totalChapters,
+    chapter: {
+      index: chapter.index,
+      title: convertText(chapter.title, convertMode),
+      originalTitle: chapter.title,
+      wordCount: chapter.wordCount,
+      pageCount: chapter.pageCount || null,
+      content: convertedContent,
+      rawLineContent: convertedRawLineContent,
+      blocks: convertedBlocks,
+      prevIndex: chIdx > 0 ? chIdx - 1 : null,
+      nextIndex: chIdx < parsed.chapters.length - 1 ? chIdx + 1 : null
+    }
+  };
+  setCache(convertedChapterCache, cacheKey, payload, 96);
+  return payload;
+}
 
 /**
  * 3. Get Book Table of Contents & Metadata (No full book download!)
@@ -650,37 +961,41 @@ app.get('/api/books/:id/toc', async (req, res) => {
     const convertMode = req.query.convert || 's2twp';
     const headerWebdav = getRequestWebdavConfig(req);
 
-    const { parsed } = await getParsedBook(id, headerWebdav);
-
-    const chapters = parsed.chapters.map((ch) => ({
-      index: ch.index,
-      title: convertText(ch.title, convertMode),
-      originalTitle: ch.title,
-      wordCount: ch.wordCount,
-      pageCount: ch.pageCount || null
-    }));
+    const { parsed, mtimeKey } = await getParsedBook(id, headerWebdav);
+    const book = buildConvertedBookToc(id, parsed, mtimeKey, convertMode);
 
     res.json({
       ok: true,
-      book: {
-        id,
-        title: convertText(parsed.title, convertMode),
-        originalTitle: parsed.title,
-        author: convertText(parsed.author, convertMode),
-        description: convertText(parsed.description, convertMode),
-        format: parsed.format,
-        encoding: parsed.encoding,
-        isComic: Boolean(parsed.isComic),
-        comicPageCount: parsed.comicPageCount || null,
-        mangaRtl: parsed.mangaRtl !== undefined ? Boolean(parsed.mangaRtl) : true,
-        rawPdfUrl: parsed.rawPdfUrl || null,
-        pdfPageCount: parsed.pdfPageCount || null,
-        pdfReflowed: Boolean(parsed.pdfReflowed),
-        pdfReflowStats: parsed.pdfReflowStats || null,
-        totalChapters: parsed.totalChapters,
-        totalWords: parsed.totalWords,
-        chapters
-      }
+      book
+    });
+  } catch (err) {
+    res.status(404).json({ ok: false, error: err.message });
+  }
+});
+
+/**
+ * 3a. Single-Round-Trip Open Book (TOC + target initial chapter in 1 HTTP call!)
+ */
+app.get('/api/books/:id/open', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const convertMode = req.query.convert || 's2twp';
+    const rawIdx = parseInt(req.query.chapter, 10);
+    const headerWebdav = getRequestWebdavConfig(req);
+
+    const { parsed, mtimeKey } = await getParsedBook(id, headerWebdav);
+    const book = buildConvertedBookToc(id, parsed, mtimeKey, convertMode);
+    const total = Math.max(1, parsed.chapters.length);
+    const clampedIdx = Math.max(0, Math.min(isNaN(rawIdx) ? 0 : rawIdx, total - 1));
+    const chapterRes =
+      parsed.chapters.length > 0
+        ? buildConvertedChapter(id, parsed, mtimeKey, clampedIdx, convertMode)
+        : null;
+
+    res.json({
+      ok: true,
+      book,
+      chapter: chapterRes ? chapterRes.chapter : null
     });
   } catch (err) {
     res.status(404).json({ ok: false, error: err.message });
@@ -761,46 +1076,12 @@ app.get('/api/books/:id/chapter/:index', async (req, res) => {
     const convertMode = req.query.convert || 's2twp';
     const headerWebdav = getRequestWebdavConfig(req);
 
-    const { parsed } = await getParsedBook(id, headerWebdav);
+    const { parsed, mtimeKey } = await getParsedBook(id, headerWebdav);
     if (isNaN(chIdx) || chIdx < 0 || chIdx >= parsed.chapters.length) {
       return res.status(404).json({ ok: false, error: '章節索引超出範圍' });
     }
 
-    const chapter = parsed.chapters[chIdx];
-    const convertedContent = convertText(chapter.content, convertMode);
-    const convertedRawLineContent = chapter.rawLineContent
-      ? convertText(chapter.rawLineContent, convertMode)
-      : null;
-
-    let convertedBlocks = null;
-    if (chapter.blocks && Array.isArray(chapter.blocks)) {
-      convertedBlocks = chapter.blocks.map((b) => {
-        if (b.type === 'image') return b;
-        return {
-          ...b,
-          text: convertText(b.text, convertMode)
-        };
-      });
-    }
-
-    res.json({
-      ok: true,
-      bookId: id,
-      bookTitle: convertText(parsed.title, convertMode),
-      totalChapters: parsed.totalChapters,
-      chapter: {
-        index: chapter.index,
-        title: convertText(chapter.title, convertMode),
-        originalTitle: chapter.title,
-        wordCount: chapter.wordCount,
-        pageCount: chapter.pageCount || null,
-        content: convertedContent,
-        rawLineContent: convertedRawLineContent,
-        blocks: convertedBlocks,
-        prevIndex: chIdx > 0 ? chIdx - 1 : null,
-        nextIndex: chIdx < parsed.chapters.length - 1 ? chIdx + 1 : null
-      }
-    });
+    res.json(buildConvertedChapter(id, parsed, mtimeKey, chIdx, convertMode));
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -881,11 +1162,14 @@ app.post('/api/books/upload', (req, res) => {
 
     // Update index incrementally so newly uploaded book appears immediately without full 50k+ rescan
     const uploadedItem = buildLocalBookItem(NOVELS_DIR, targetPath, safeFilename);
+    const nowMs = Date.now();
+    uploadedItem.mtime = new Date(nowMs).toISOString();
+    cachedFolderMtimes[uploadedItem.folder] = nowMs;
     if (Array.isArray(cachedNovelsIndex)) {
       const existingIdx = cachedNovelsIndex.findIndex((x) => x._id === uploadedItem._id);
       if (existingIdx >= 0) cachedNovelsIndex[existingIdx] = uploadedItem;
       else cachedNovelsIndex.unshift(uploadedItem);
-      saveDiskIndexCache(cachedNovelsIndex);
+      saveDiskIndexCache(cachedNovelsIndex, cachedFolderMtimes);
     } else {
       refreshNovelsIndexInBackground().catch(() => {});
     }
