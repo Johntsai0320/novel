@@ -289,6 +289,7 @@
       microGripMode: 'standard', // 'standard' (標準橫握) | 'right_hand' (右手直握) | 'left_hand' (左手直握)
       pageTurnerNextKey: '',     // Learned custom key token "code|key|keyCode|label"
       pageTurnerPrevKey: '',     // Learned custom key token "code|key|keyCode|label"
+      pageTurnerRefreshKey: '',  // Learned custom ghost-refresh key token "code|key|keyCode|label"
       clickFlip: 'both',         // 'both' | 'left_next' | 'next_only' | 'off'
       autoFlipIntervalSec: 8,    // 自動翻頁間隔秒數 (1 ~ 120 秒)
       autoFlipRefreshEvery: 'auto' // 自動翻頁刷殘影頻率: 'auto' (墨水屏每5頁) | 0 (關閉) | 1 | 3 | 5 | 10
@@ -316,7 +317,7 @@
     annotColor: 'yellow',   // 'yellow' | 'green' | 'blue' | 'pink'
     pendingSelectionText: '',
     editingHighlightId: null,
-    learningTurnerTarget: null // null | 'next' | 'prev'
+    learningTurnerTarget: null // null | 'next' | 'prev' | 'refresh'
   };
 
   const AUTO_FLIP_MIN_SEC = 1;
@@ -4716,11 +4717,13 @@
       comicDirection = 'rtl',
       isVertical = false,
       nextBinding = '',
-      prevBinding = ''
+      prevBinding = '',
+      refreshBinding = ''
     } = options;
 
     if (matchesGamepadBindingToken(inputCode, nextBinding)) return 'next';
     if (matchesGamepadBindingToken(inputCode, prevBinding)) return 'prev';
+    if (matchesGamepadBindingToken(inputCode, refreshBinding)) return 'refresh';
 
     const swapped = turnerMode === 'swapped';
     const invertAction = (act) => (swapped ? (act === 'next' ? 'prev' : 'next') : act);
@@ -4775,7 +4778,8 @@
 
     if (inputCode === 'GP:BTN:8') return 'close';
     if (inputCode === 'GP:BTN:9') return 'jump';
-    if (inputCode === 'GP:BTN:16' || inputCode === 'GP:BTN:17') return 'fullscreen';
+    if (inputCode === 'GP:BTN:16') return 'fullscreen';
+    if (inputCode === 'GP:BTN:17') return 'refresh';
     return null;
   }
 
@@ -6935,6 +6939,7 @@
 
     const nextBtn = document.getElementById('learn-turner-next-btn');
     const prevBtn = document.getElementById('learn-turner-prev-btn');
+    const refreshLearnBtn = document.getElementById('learn-turner-refresh-btn');
     if (nextBtn) {
       const listening = state.learningTurnerTarget === 'next';
       nextBtn.classList.toggle('listening', listening);
@@ -6949,13 +6954,26 @@
         ? '請按翻頁器「上一頁」... (Esc取消)'
         : `🎯 上一頁：${getTurnerBindingLabel(s.pageTurnerPrevKey)}`;
     }
+    if (refreshLearnBtn) {
+      const listening = state.learningTurnerTarget === 'refresh';
+      refreshLearnBtn.classList.toggle('listening', listening);
+      refreshLearnBtn.textContent = listening
+        ? '請按 8BitDo「刷殘影」按鍵... (Esc取消)'
+        : s.pageTurnerRefreshKey
+        ? `✨ 刷殘影：${getTurnerBindingLabel(s.pageTurnerRefreshKey)}`
+        : '✨ 配對刷殘影鍵：預設 ★ / R';
+    }
 
     const statusEl = document.getElementById('turner-keys-status');
     if (statusEl) {
-      if (s.pageTurnerNextKey || s.pageTurnerPrevKey) {
-        statusEl.textContent = `已綁定：下=[${getTurnerBindingLabel(s.pageTurnerNextKey)}] / 上=[${getTurnerBindingLabel(s.pageTurnerPrevKey)}]`;
+      if (s.pageTurnerNextKey || s.pageTurnerPrevKey || s.pageTurnerRefreshKey) {
+        const parts = [];
+        if (s.pageTurnerNextKey) parts.push(`下=[${getTurnerBindingLabel(s.pageTurnerNextKey)}]`);
+        if (s.pageTurnerPrevKey) parts.push(`上=[${getTurnerBindingLabel(s.pageTurnerPrevKey)}]`);
+        if (s.pageTurnerRefreshKey) parts.push(`刷=[${getTurnerBindingLabel(s.pageTurnerRefreshKey)}]`);
+        statusEl.textContent = `已綁定：${parts.join(' / ')}`;
       } else {
-        statusEl.textContent = '自訂按鍵：尚未綁定（預設支援 PgUp/PgDn/方向鍵/空白/Enter/音量鍵）';
+        statusEl.textContent = '自訂按鍵：尚未綁定（預設 ★ / R 刷殘影）';
       }
     }
 
@@ -7535,6 +7553,9 @@
         if (state.learningTurnerTarget === 'next') {
           state.settings.pageTurnerNextKey = token;
           showToast(`✅ 已配對 8BitDo「下一頁」：${label}`);
+        } else if (state.learningTurnerTarget === 'refresh') {
+          state.settings.pageTurnerRefreshKey = token;
+          showToast(`✨ 已配對 8BitDo「刷殘影」：${label}`);
         } else {
           state.settings.pageTurnerPrevKey = token;
           showToast(`✅ 已配對 8BitDo「上一頁」：${label}`);
@@ -7557,7 +7578,8 @@
         comicDirection: state.settings.comicDirection || 'rtl',
         isVertical: isVerticalMode(),
         nextBinding: state.settings.pageTurnerNextKey,
-        prevBinding: state.settings.pageTurnerPrevKey
+        prevBinding: state.settings.pageTurnerPrevKey,
+        refreshBinding: state.settings.pageTurnerRefreshKey
       });
       if (!action) return;
 
@@ -7583,6 +7605,8 @@
         toggleAutoFlip();
       } else if (action === 'jump') {
         toggleJumpPagePopover();
+      } else if (action === 'refresh') {
+        triggerGhostRefresh({ delayMs: 20 });
       } else if (action === 'close') {
         closeReaderView();
       }
@@ -7607,6 +7631,9 @@
         if (state.learningTurnerTarget === 'next') {
           state.settings.pageTurnerNextKey = token;
           showToast(`✅ 已配對「下一頁」按鍵：${label}`);
+        } else if (state.learningTurnerTarget === 'refresh') {
+          state.settings.pageTurnerRefreshKey = token;
+          showToast(`✨ 已配對「刷殘影」按鍵：${label}`);
         } else {
           state.settings.pageTurnerPrevKey = token;
           showToast(`✅ 已配對「上一頁」按鍵：${label}`);
@@ -7660,6 +7687,16 @@
         triggerTurnerAction('prev');
         return;
       }
+      if (matchesTurnerBinding(e, state.settings.pageTurnerRefreshKey)) {
+        e.preventDefault();
+        if (isBluetoothRepeat) return;
+        const nowTs = Date.now();
+        if (state._lastTurnerAction === 'refresh' && nowTs - (state._lastTurnerKeyTs || 0) < 160) return;
+        state._lastTurnerAction = 'refresh';
+        state._lastTurnerKeyTs = nowTs;
+        triggerGhostRefresh({ delayMs: 20 });
+        return;
+      }
 
       if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
@@ -7676,6 +7713,12 @@
       if ((e.key === 'a' || e.key === 'A') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         toggleAutoFlip();
+        return;
+      }
+
+      if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        triggerGhostRefresh({ delayMs: 20 });
         return;
       }
 
@@ -7763,6 +7806,7 @@
         const isBoundTurner =
           matchesTurnerBinding(e, state.settings.pageTurnerNextKey) ||
           matchesTurnerBinding(e, state.settings.pageTurnerPrevKey) ||
+          matchesTurnerBinding(e, state.settings.pageTurnerRefreshKey) ||
           Boolean(classifyPageTurnerKey(e));
         if (isBoundTurner) {
           e.preventDefault();
@@ -8749,7 +8793,17 @@
     if (manualGhostRefreshBtn) {
       manualGhostRefreshBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        manualGhostRefreshBtn.blur();
         document.getElementById('reader-settings-popover')?.classList.remove('open');
+        triggerGhostRefresh({ delayMs: 20 });
+      });
+    }
+
+    const readerGhostRefreshBtn = document.getElementById('reader-ghost-refresh-btn');
+    if (readerGhostRefreshBtn) {
+      readerGhostRefreshBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        readerGhostRefreshBtn.blur();
         triggerGhostRefresh({ delayMs: 20 });
       });
     }
@@ -8861,6 +8915,15 @@
       fsHudJumpBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         toggleJumpPagePopover();
+      });
+    }
+
+    const fsHudGhostRefreshBtn = document.getElementById('fullscreen-hud-ghost-refresh-btn');
+    if (fsHudGhostRefreshBtn) {
+      fsHudGhostRefreshBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        fsHudGhostRefreshBtn.blur();
+        triggerGhostRefresh({ delayMs: 20 });
       });
     }
 
@@ -8990,6 +9053,19 @@
       });
     }
 
+    const learnRefreshBtn = document.getElementById('learn-turner-refresh-btn');
+    if (learnRefreshBtn) {
+      learnRefreshBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.learningTurnerTarget = state.learningTurnerTarget === 'refresh' ? null : 'refresh';
+        updateEinkAndTurnerUI();
+        if (state.learningTurnerTarget) {
+          startGamepadLoopIfNeeded();
+          showToast('請立即按下 8BitDo Micro / 藍牙翻頁器的「刷殘影」按鈕進行配對...');
+        }
+      });
+    }
+
     const resetTurnerBtn = document.getElementById('reset-turner-keys-btn');
     if (resetTurnerBtn) {
       resetTurnerBtn.addEventListener('click', (e) => {
@@ -8997,6 +9073,7 @@
         state.learningTurnerTarget = null;
         state.settings.pageTurnerNextKey = '';
         state.settings.pageTurnerPrevKey = '';
+        state.settings.pageTurnerRefreshKey = '';
         updateEinkAndTurnerUI();
         pushCloudSync();
         showToast('已清除自訂翻頁器按鍵綁定，恢復預設鍵位');
