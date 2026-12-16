@@ -214,8 +214,8 @@ body.eink-mode .reader-canvas-wrapper.comic-reader-canvas {
 }
 
 body.eink-mode .reader-canvas-wrapper.vertical-mode {
-  height: calc(100vh - 64px - var(--eink-bottom-safe, 96px));
-  height: calc(100dvh - 64px - var(--eink-bottom-safe, 96px));
+  height: calc(100vh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 96px));
+  height: calc(100dvh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 96px));
   padding-bottom: calc(3.25rem + env(safe-area-inset-bottom, 0px));
 }
 
@@ -1248,7 +1248,18 @@ button {
 }
 
 .reader-title-stack {
+  flex: 1 1 auto;
   min-width: 0;
+}
+
+.reader-sync-badge {
+  flex: 0 0 auto;
+  margin-left: auto;
+  width: 6.2rem;
+  justify-content: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-align: center;
 }
 
 .reader-book-title {
@@ -1284,6 +1295,18 @@ button {
   white-space: nowrap;
   padding: 0.34rem 0.56rem;
   font-size: 0.8rem;
+}
+
+#reader-jump-page-btn {
+  font-variant-numeric: tabular-nums;
+  min-width: 6.4rem;
+  justify-content: center;
+}
+
+#reader-auto-flip-btn {
+  font-variant-numeric: tabular-nums;
+  min-width: 4.6rem;
+  justify-content: center;
 }
 
 /* Reader Progress Ribbon at very top of viewport */
@@ -1813,13 +1836,13 @@ body.reader-fullscreen .settings-popover {
   to { transform: translateY(0); opacity: 1; }
 }
 
-/* Tablet & E-Ink Responsive Refinements (e.g. BOOX Note Air6 C / iPad) */
-@media (max-width: 1180px) {
+/* Tablet & E-Ink Responsive Refinements (e.g. BOOX Note Air6 C portrait & landscape / iPad) */
+@media (max-width: 1360px) {
   .reader-topbar {
-    padding: 0.4rem 0.7rem;
+    padding: 0.38rem 0.7rem;
   }
   .reader-topbar-inner {
-    gap: 0.34rem 0.5rem;
+    gap: 0.32rem 0.5rem;
   }
   .reader-nav-left {
     flex: 1 1 100%;
@@ -1833,7 +1856,7 @@ body.reader-fullscreen .settings-popover {
     gap: 0.3rem;
   }
   .reader-actions .btn {
-    padding: 0.28rem 0.5rem;
+    padding: 0.28rem 0.48rem;
     font-size: 0.77rem;
   }
 }
@@ -2163,8 +2186,8 @@ mark.reader-highlight.has-note::after {
   font-feature-settings: "vert" 1, "vrt2" 1;
   max-width: 100vw;
   width: 100%;
-  height: calc(100vh - 60px - var(--eink-bottom-safe, 0px));
-  height: calc(100dvh - 60px - var(--eink-bottom-safe, 0px));
+  height: calc(100vh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 0px));
+  height: calc(100dvh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 0px));
   margin: 0;
   padding: 1.75rem 2.25rem calc(3.25rem + env(safe-area-inset-bottom, 0px));
   overflow-x: auto;
@@ -2543,10 +2566,18 @@ mark.reader-highlight.has-note::after {
 
 .fullscreen-hud-info {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   font-size: 0.74rem;
   font-weight: 600;
   color: #fff;
   padding: 0 0.15rem;
+}
+
+#fullscreen-hud-auto-flip-btn {
+  font-variant-numeric: tabular-nums;
+  min-width: 4.2rem;
+  justify-content: center;
 }
 
 .fullscreen-hud-action-btn,

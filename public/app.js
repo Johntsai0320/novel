@@ -3420,12 +3420,30 @@
     }
   }
 
+  function formatCompactReaderSyncLabel(text) {
+    const raw = String(text || '');
+    if (raw.includes('離線') || raw.includes('暫存')) return '⚠️ 離線';
+    if (raw.includes('本機')) return '💾 已本機';
+    if (raw.includes('正在') || raw.includes('同步中')) return '☁️ 同步中';
+    return '☁️ 已同步';
+  }
+
   function updateSyncIndicator(text) {
     const libBadge = document.getElementById('last-sync-badge');
     const readerBadge = document.getElementById('reader-sync-indicator');
     const syncKeyEl = document.getElementById('sync-key-badge');
     if (libBadge) libBadge.textContent = text;
-    if (readerBadge) readerBadge.textContent = text;
+    if (readerBadge) {
+      const compact = formatCompactReaderSyncLabel(text);
+      const isTransientSaving = compact === '☁️ 同步中';
+      const curText = readerBadge.textContent || '';
+      const alreadySettled = curText === '☁️ 已同步' || curText === '💾 已本機';
+      // In E-Ink mode, avoid flashing the topbar badge on every routine background progress save
+      if (!(isEinkActive() && isTransientSaving && alreadySettled) && curText !== compact) {
+        readerBadge.textContent = compact;
+      }
+      readerBadge.title = text;
+    }
     if (syncKeyEl) syncKeyEl.textContent = state.syncKey;
   }
 
