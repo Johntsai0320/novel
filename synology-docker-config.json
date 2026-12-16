@@ -1,5 +1,5 @@
 {
-   "cmd" : "sh -c \"apk add --no-cache git && if [ -d /app/.git ]; then cd /app && git fetch --all && git reset --hard origin/main; else rm -rf /app/* /app/.[!.]* 2>/dev/null; git clone https://github.com/Johntsai0320/novel.git /app && cd /app; fi && npm install --omit=dev && node server/index.js\"",
+   "cmd" : "sh -c \"(command -v git >/dev/null 2>&1 || apk add --no-cache git || true) && if [ -d /app/.git ]; then cd /app && (git fetch --all && git reset --hard origin/main || echo '[Warn] GitHub update skipped'); else rm -rf /app/* /app/.[!.]* 2>/dev/null; git clone https://github.com/Johntsai0320/novel.git /app && cd /app; fi && if [ ! -d /app/node_modules ]; then npm install --omit=dev --no-audit --no-fund; else (npm install --omit=dev --no-audit --no-fund || true); fi && exec node --max-old-space-size=512 server/index.js\"",
    "container_name" : "nas-novel-reader",
    "cpu_priority" : 50,
    "enable_publish_all_ports" : false,

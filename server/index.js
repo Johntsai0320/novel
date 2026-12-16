@@ -62,12 +62,14 @@ app.use((req, res, next) => {
 
   const origJson = res.json.bind(res);
   res.json = (body) => {
+    if (res.headersSent || res.writableEnded) return res;
     const jsonStr = JSON.stringify(body);
     if (jsonStr.length < 1024) {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       return res.send(jsonStr);
     }
     zlib.gzip(Buffer.from(jsonStr, 'utf8'), { level: 1 }, (err, compressed) => {
+      if (res.headersSent || res.writableEnded) return;
       if (err) {
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         return res.send(jsonStr);
@@ -103,10 +105,12 @@ app.use((req, res, next) => {
   if (!acceptEnc.includes('gzip')) return next();
 
   fs.stat(fullPath, (statErr, st) => {
+    if (res.headersSent || res.writableEnded) return;
     if (statErr || !st.isFile()) return next();
     const cacheKey = `${fullPath}:${st.mtimeMs}:${st.size}`;
     let gzipBuf = staticGzipCache.get(cacheKey);
     const sendGz = (buf) => {
+      if (res.headersSent || res.writableEnded) return;
       res.setHeader('Content-Type', mime);
       res.setHeader('Content-Encoding', 'gzip');
       res.setHeader('Vary', 'Accept-Encoding');
@@ -118,9 +122,11 @@ app.use((req, res, next) => {
     };
     if (gzipBuf) return sendGz(gzipBuf);
     fs.readFile(fullPath, (readErr, rawBuf) => {
+      if (res.headersSent || res.writableEnded) return;
       if (readErr) return next();
       if (rawBuf.length < 512) return next();
       zlib.gzip(rawBuf, { level: 6 }, (gzErr, gzBuf) => {
+        if (res.headersSent || res.writableEnded) return;
         if (gzErr) return next();
         if (staticGzipCache.size > 40) staticGzipCache.clear();
         staticGzipCache.set(cacheKey, gzBuf);
@@ -134,9 +140,13 @@ app.use(express.json({ limit: '50mb' }));
 app.use(express.static(PUBLIC_DIR, { maxAge: 60000 }));
 
 // In-memory LRU caches for parsed books & pre-converted TOC/chapters
-const MAX_CACHE_ITEMS = 24;
+const MAX_CACHE_ITEMS = 16;
+const MAX_RAW_CACHE_ITEMS = 8;
+const MAX_RAW_CACHE_BYTES = 128 * 1024 * 1024;
+const MAX_SINGLE_RAW_BYTES = 48 * 1024 * 1024;
 const parsedBookCache = new Map();
 const rawBufferCache = new Map();
+let rawBufferCacheBytes = 0;
 const convertedTocCache = new Map();
 const convertedChapterCache = new Map();
 const inFlightParsePromises = new Map();
@@ -147,6 +157,25 @@ function setCache(map, key, value, maxItems = MAX_CACHE_ITEMS) {
   if (map.size > maxItems) {
     const oldestKey = map.keys().next().value;
     map.delete(oldestKey);
+  }
+}
+
+function setRawBufferCache(key, buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length > MAX_SINGLE_RAW_BYTES) return;
+  if (rawBufferCache.has(key)) {
+    rawBufferCacheBytes -= rawBufferCache.get(key).length;
+    rawBufferCache.delete(key);
+  }
+  rawBufferCache.set(key, buffer);
+  rawBufferCacheBytes += buffer.length;
+  while (
+    rawBufferCache.size > MAX_RAW_CACHE_ITEMS ||
+    (rawBufferCacheBytes > MAX_RAW_CACHE_BYTES && rawBufferCache.size > 1)
+  ) {
+    const oldestKey = rawBufferCache.keys().next().value;
+    const oldestBuf = rawBufferCache.get(oldestKey);
+    rawBufferCacheBytes -= oldestBuf ? oldestBuf.length : 0;
+    rawBufferCache.delete(oldestKey);
   }
 }
 
@@ -203,16 +232,31 @@ function loadSyncStore() {
   return cachedSyncStore;
 }
 
+let syncStoreDirty = false;
+let syncWriteQueue = Promise.resolve();
+
 function saveSyncStore(store) {
   cachedSyncStore = store;
+  syncStoreDirty = true;
   const payload = JSON.stringify(store, null, 2);
-  fs.promises
-    .writeFile(SYNC_FILE, payload, 'utf8')
+  syncWriteQueue = syncWriteQueue
+    .then(() => fs.promises.writeFile(SYNC_FILE, payload, 'utf8'))
     .then(() => fs.promises.stat(SYNC_FILE))
     .then((st) => {
       cachedSyncMtimeMs = st.mtimeMs;
+      syncStoreDirty = false;
     })
     .catch(() => {});
+}
+
+function flushSyncStoreSync() {
+  if (!syncStoreDirty || !cachedSyncStore) return;
+  try {
+    const tmpFile = `${SYNC_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(cachedSyncStore, null, 2), 'utf8');
+    fs.renameSync(tmpFile, SYNC_FILE);
+    syncStoreDirty = false;
+  } catch (_) {}
 }
 
 function getProfileData(store, syncKey = 'default') {
@@ -500,7 +544,7 @@ async function getParsedBook(bookId, customWebdavHeader = null) {
       ext === '.azw3' ||
       ext === '.azw'
     ) {
-      setCache(rawBufferCache, mtimeKey, buffer, 10);
+      setRawBufferCache(mtimeKey, buffer);
     }
 
     return { parsed, buffer, mtimeKey };
@@ -1377,6 +1421,9 @@ app.post('/api/config', async (req, res) => {
     // Clear cache when config changes
     parsedBookCache.clear();
     rawBufferCache.clear();
+    rawBufferCacheBytes = 0;
+    convertedTocCache.clear();
+    convertedChapterCache.clear();
 
     res.json({
       ok: true,
@@ -1423,7 +1470,18 @@ app.post('/api/webdav/test', async (req, res) => {
   }
 });
 
-app.listen(PORT, '0.0.0.0', () => {
+// Express global error middleware (prevents malformed URI / body parser errors from crashing process)
+app.use((err, req, res, next) => {
+  if (!err) return next();
+  console.error(`[HTTP Error] ${req?.method || 'REQ'} ${req?.originalUrl || ''}:`, err.message || err);
+  if (res.headersSent || res.writableEnded) return;
+  res.status(err.status || err.statusCode || 500).json({
+    ok: false,
+    error: err.message || '伺服器內部錯誤'
+  });
+});
+
+const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`====================================================`);
   console.log(`📚 雲端書閣 NAS 小說閱讀平台已啟動`);
   console.log(`🌐 存取網址: http://localhost:${PORT}`);
@@ -1433,3 +1491,39 @@ app.listen(PORT, '0.0.0.0', () => {
   loadDiskIndexCache();
   refreshNovelsIndexInBackground().catch(() => {});
 });
+
+server.on('error', (err) => {
+  console.error('[Server Error]', err);
+  if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+    process.exit(1);
+  }
+});
+
+// Prevent transient client socket drops, bad files, or WebDAV timeouts from crashing container
+process.on('uncaughtException', (err) => {
+  console.error(`[UncaughtException ${new Date().toISOString()}]`, err && err.stack ? err.stack : err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error(`[UnhandledRejection ${new Date().toISOString()}]`, reason && reason.stack ? reason.stack : reason);
+});
+
+// Graceful shutdown for Synology Container Manager / Docker stop & restart -> exits with code 0
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Shutdown] Received ${signal}, flushing sync data and closing server cleanly...`);
+  flushSyncStoreSync();
+  const forceTimer = setTimeout(() => {
+    process.exit(0);
+  }, 3000);
+  forceTimer.unref();
+  server.close(() => {
+    clearTimeout(forceTimer);
+    process.exit(0);
+  });
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

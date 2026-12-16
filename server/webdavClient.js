@@ -6,6 +6,14 @@ if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === undefined) {
   process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 }
 
+function safeDecodeURIComponent(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch (_) {
+    return str;
+  }
+}
+
 /**
  * Normalize WebDAV base URL and relative path into a full request URL.
  * Intelligently handles cases where the user includes part of the path in baseUrl.
@@ -13,7 +21,7 @@ if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === undefined) {
 function buildWebdavUrl(baseUrl, remotePath = '/', isDirectory = false) {
   const parsedUrl = new URL(baseUrl.startsWith('http') ? baseUrl : `https://${baseUrl}`);
   const origin = parsedUrl.origin;
-  const urlPath = decodeURIComponent(parsedUrl.pathname || '/').replace(/\/+$/, '');
+  const urlPath = safeDecodeURIComponent(parsedUrl.pathname || '/').replace(/\/+$/, '');
 
   let cleanRel = ('/' + remotePath.replace(/^\/+/, '')).replace(/\/+/g, '/');
 
@@ -27,7 +35,7 @@ function buildWebdavUrl(baseUrl, remotePath = '/', isDirectory = false) {
 
   const encodedSegments = combinedPath
     .split('/')
-    .map((seg) => (seg ? encodeURIComponent(decodeURIComponent(seg)) : ''))
+    .map((seg) => (seg ? encodeURIComponent(safeDecodeURIComponent(seg)) : ''))
     .join('/');
 
   let finalUrl = `${origin}${encodedSegments.startsWith('/') ? '' : '/'}${encodedSegments}`;
@@ -61,6 +69,7 @@ async function listWebdavNovels(config, subPath = '/', currentDepth = 0, maxDept
 
   const response = await fetch(fullUrl, {
     method: 'PROPFIND',
+    signal: AbortSignal.timeout(15000),
     headers: getAuthHeaders(username, password, {
       Depth: '1',
       'Content-Type': 'application/xml; charset=utf-8'
@@ -78,14 +87,14 @@ async function listWebdavNovels(config, subPath = '/', currentDepth = 0, maxDept
   const subDirs = [];
 
   const fullUrlObj = new URL(fullUrl);
-  const currentReqPath = decodeURIComponent(fullUrlObj.pathname).replace(/\/+$/, '');
+  const currentReqPath = safeDecodeURIComponent(fullUrlObj.pathname).replace(/\/+$/, '');
 
   // Parse WebDAV multistatus response nodes
   $('response, d\\:response, D\\:response, lp1\\:response').each((idx, el) => {
     const hrefRaw = $(el).find('href, d\\:href, D\\:href').first().text().trim();
     if (!hrefRaw) return;
 
-    const decodedHref = decodeURIComponent(hrefRaw);
+    const decodedHref = safeDecodeURIComponent(hrefRaw);
     const isCollection =
       $(el).find('collection, d\\:collection, D\\:collection').length > 0 ||
       decodedHref.endsWith('/');
@@ -154,6 +163,7 @@ async function fetchWebdavFileBuffer(config, relativePath) {
 
   const response = await fetch(fullUrl, {
     method: 'GET',
+    signal: AbortSignal.timeout(45000),
     headers: getAuthHeaders(username, password)
   });
 
@@ -176,6 +186,7 @@ async function saveWebdavSyncJson(config, syncData) {
 
   const response = await fetch(fullUrl, {
     method: 'PUT',
+    signal: AbortSignal.timeout(15000),
     headers: getAuthHeaders(username, password, {
       'Content-Type': 'application/json; charset=utf-8'
     }),
@@ -193,6 +204,7 @@ async function loadWebdavSyncJson(config) {
 
   const response = await fetch(fullUrl, {
     method: 'GET',
+    signal: AbortSignal.timeout(15000),
     headers: getAuthHeaders(username, password)
   });
 
