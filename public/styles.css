@@ -192,6 +192,10 @@ body.eink-mode .theme-swatch {
   min-height: 38px;
 }
 
+body.eink-mode .reader-topbar .btn {
+  min-height: 34px;
+}
+
 body.eink-mode .chapter-content {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -1226,20 +1230,21 @@ button {
 }
 
 .reader-topbar-inner {
-  max-width: 1120px;
+  max-width: 1380px;
   margin: 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.42rem 0.75rem;
 }
 
 .reader-nav-left {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: 0.65rem;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 220px;
 }
 
 .reader-title-stack {
@@ -1266,8 +1271,19 @@ button {
 .reader-actions {
   display: flex;
   align-items: center;
-  gap: 0.45rem;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.36rem;
+  flex: 1 1 auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.reader-actions .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 0.34rem 0.56rem;
+  font-size: 0.8rem;
 }
 
 /* Reader Progress Ribbon at very top of viewport */
@@ -1383,11 +1399,12 @@ button {
 
 .settings-popover {
   position: fixed;
-  top: 60px;
-  right: 1.25rem;
+  top: calc(var(--reader-topbar-height, 64px) + 6px);
+  right: 1rem;
   width: 340px;
-  max-width: calc(100vw - 2rem);
-  max-height: calc(100vh - 80px);
+  max-width: calc(100vw - 1.5rem);
+  max-height: calc(100vh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 0px) - 18px);
+  max-height: calc(100dvh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 0px) - 18px);
   overflow-y: auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
@@ -1396,6 +1413,12 @@ button {
   padding: 1.15rem;
   z-index: 80;
   display: none;
+}
+
+body.reader-fullscreen .settings-popover {
+  top: 3.1rem;
+  max-height: calc(100vh - var(--eink-bottom-safe, 0px) - 64px);
+  max-height: calc(100dvh - var(--eink-bottom-safe, 0px) - 64px);
 }
 
 .settings-popover.open {
@@ -1790,6 +1813,31 @@ button {
   to { transform: translateY(0); opacity: 1; }
 }
 
+/* Tablet & E-Ink Responsive Refinements (e.g. BOOX Note Air6 C / iPad) */
+@media (max-width: 1180px) {
+  .reader-topbar {
+    padding: 0.4rem 0.7rem;
+  }
+  .reader-topbar-inner {
+    gap: 0.34rem 0.5rem;
+  }
+  .reader-nav-left {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .reader-actions {
+    flex: 1 1 100%;
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 0.3rem;
+  }
+  .reader-actions .btn {
+    padding: 0.28rem 0.5rem;
+    font-size: 0.77rem;
+  }
+}
+
 /* Mobile Responsive Refinements */
 @media (max-width: 768px) {
   .top-header {
@@ -1817,7 +1865,7 @@ button {
     height: 116px;
   }
   .reader-topbar {
-    padding: 0.32rem 0.6rem;
+    padding: 0.32rem 0.55rem;
     max-width: 100%;
   }
   .reader-topbar-inner {
@@ -1832,30 +1880,26 @@ button {
   .reader-actions {
     width: 100%;
     max-width: 100%;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    gap: 0.28rem;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 0.26rem;
     justify-content: flex-start;
-  }
-  .reader-actions::-webkit-scrollbar {
-    display: none;
   }
   .reader-actions .btn {
     flex: 0 0 auto;
     white-space: nowrap;
-    padding: 0.22rem 0.46rem;
+    padding: 0.22rem 0.44rem;
     font-size: 0.74rem;
   }
   .settings-popover {
-    top: 88px;
-    max-height: calc(100vh - 102px);
-    max-height: calc(100dvh - 102px);
+    right: 0.6rem;
+    top: calc(var(--reader-topbar-height, 92px) + 6px);
+    max-height: calc(100vh - var(--reader-topbar-height, 92px) - var(--eink-bottom-safe, 0px) - 16px);
+    max-height: calc(100dvh - var(--reader-topbar-height, 92px) - var(--eink-bottom-safe, 0px) - 16px);
   }
   body.reader-fullscreen .settings-popover {
     top: 3.1rem;
-    max-height: calc(100dvh - 64px);
+    max-height: calc(100dvh - var(--eink-bottom-safe, 0px) - 64px);
   }
   .reader-canvas-wrapper {
     padding: 1.6rem 1.15rem calc(5.5rem + var(--eink-bottom-safe, 0px) + env(safe-area-inset-bottom, 0px));
@@ -1913,7 +1957,7 @@ button {
 /* Floating Annotation Toolbar */
 .annotation-toolbar {
   position: sticky;
-  top: 56px;
+  top: calc(var(--reader-topbar-height, 60px) + 4px);
   z-index: 48;
   max-width: fit-content;
   margin: 0.5rem auto 0;

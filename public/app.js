@@ -5245,6 +5245,7 @@
     const popover = document.getElementById('jump-page-popover');
     if (!popover || !state.currentBook) return;
     document.getElementById('reader-settings-popover')?.classList.remove('open');
+    syncReaderViewportHeight();
     syncJumpPagePopoverUI();
     popover.classList.add('open');
     const input = document.getElementById('jump-page-input');
@@ -7025,6 +7026,13 @@
     if (vh > 0) {
       document.documentElement.style.setProperty('--reader-vh', `${vh}px`);
     }
+    const topbar = document.getElementById('reader-topbar');
+    if (topbar && !state.readerFullscreen) {
+      const rect = topbar.getBoundingClientRect();
+      if (rect.height > 0) {
+        document.documentElement.style.setProperty('--reader-topbar-height', `${Math.ceil(rect.height)}px`);
+      }
+    }
   }
 
   function updateFullscreenHUDInfo() {
@@ -8564,6 +8572,7 @@
     settingsBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       closeJumpPagePopover();
+      syncReaderViewportHeight();
       settingsPopover.classList.toggle('open');
     });
 
