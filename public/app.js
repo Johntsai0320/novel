@@ -5831,7 +5831,7 @@
     state.inFlightPrefetches.set(key, task);
   }
 
-  async function loadAndRenderChapter(chapterIndex, targetScrollPercent = 0) {
+  async function loadAndRenderChapter(chapterIndex, targetScrollPercent = 0, options = {}) {
     if (!state.currentBook) return;
     const bookId = state.currentBook.id;
     const clampedIndex = Math.max(
@@ -6157,8 +6157,16 @@
 
     // Restore target scroll position
     state.isRestoringScroll = true;
+    const targetHighlightId = options && options.highlightId ? options.highlightId : null;
     requestAnimationFrame(() => {
-      if (isComicPagedMode()) {
+      const targetMark =
+        targetHighlightId && !isComic
+          ? document.querySelector(`#chapter-body mark.reader-highlight[data-hl-id="${CSS.escape(targetHighlightId)}"]`)
+          : null;
+
+      if (targetMark) {
+        scrollElementIntoReaderView(targetMark, 'instant');
+      } else if (isComicPagedMode()) {
         if (isComicScrollTrapActive()) {
           parkComicScrollTrap();
         } else {
@@ -6171,6 +6179,8 @@
           targetScrollPercent > 0 ? Math.round((targetScrollPercent / 100) * maxScroll) : 0;
         scrollVerticalTo(targetPx, 'instant');
       } else {
+        const canvasEl = document.getElementById('reader-canvas');
+        if (canvasEl) canvasEl.scrollLeft = 0;
         if (targetScrollPercent > 0) {
           const maxScroll = Math.max(
             0,
@@ -6491,15 +6501,49 @@
 
     popover.classList.add('open');
 
-    // Position above or below selection rect
-    const popWidth = 310;
+    // Measure actual popover size and clamp cleanly inside viewport in both horizontal and vertical modes
+    const popRect = popover.getBoundingClientRect();
+    const popWidth = Math.max(240, Math.round(popRect.width) || 310);
+    const popHeight = Math.max(44, Math.round(popRect.height) || 56);
+    const topbarH =
+      parseInt(
+        window.getComputedStyle(document.documentElement).getPropertyValue('--reader-topbar-height'),
+        10
+      ) || 64;
+    const minTop = Math.max(12, state.readerFullscreen ? 12 : topbarH + 8);
+    const maxTop = Math.max(minTop, window.innerHeight - popHeight - 12);
+
     const left = Math.max(
       12,
       Math.min(window.innerWidth - popWidth - 12, rect.left + rect.width / 2 - popWidth / 2)
     );
-    const top = rect.top > 110 ? rect.top - 54 : rect.bottom + 10;
+    const preferredTop =
+      rect.top - popHeight - 10 >= minTop ? rect.top - popHeight - 10 : rect.bottom + 10;
+    const top = Math.max(minTop, Math.min(maxTop, preferredTop));
+
     popover.style.left = `${Math.round(left)}px`;
-    popover.style.top = `${Math.round(Math.max(64, top))}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  }
+
+  function clampSelectionPopoverToViewport() {
+    const popover = document.getElementById('text-selection-popover');
+    if (!popover || !popover.classList.contains('open')) return;
+    const popRect = popover.getBoundingClientRect();
+    const popWidth = Math.max(240, Math.round(popRect.width) || 310);
+    const popHeight = Math.max(44, Math.round(popRect.height) || 56);
+    const topbarH =
+      parseInt(
+        window.getComputedStyle(document.documentElement).getPropertyValue('--reader-topbar-height'),
+        10
+      ) || 64;
+    const minTop = Math.max(12, state.readerFullscreen ? 12 : topbarH + 8);
+    const maxTop = Math.max(minTop, window.innerHeight - popHeight - 12);
+    const curLeft = parseFloat(popover.style.left) || popRect.left || 12;
+    const curTop = parseFloat(popover.style.top) || popRect.top || minTop;
+    const clampedLeft = Math.max(12, Math.min(window.innerWidth - popWidth - 12, curLeft));
+    const clampedTop = Math.max(minTop, Math.min(maxTop, curTop));
+    popover.style.left = `${Math.round(clampedLeft)}px`;
+    popover.style.top = `${Math.round(clampedTop)}px`;
   }
 
   function hideSelectionPopover() {
@@ -6509,7 +6553,615 @@
     state.editingHighlightId = null;
   }
 
-  // Handwriting SVG Vector Layer (Normalized coordinates: x in [0..1000], y in [0..stageHeight] scaled)
+  // ==========================================================================
+  // 8C. Reading Anchor & Cross-WritingMode Stroke Projection Engine
+  // ==========================================================================
+  function getReaderContentBlocks() {
+    const bodyEl = document.getElementById('chapter-body');
+    if (!bodyEl || isComicBookActive()) return [];
+    return Array.from(bodyEl.querySelectorAll('p, h2, h3, .epub-illustration'));
+  }
+
+  function getReaderHorizontalTopEdge() {
+    const rootStyle = window.getComputedStyle(document.documentElement);
+    const topbarH = state.readerFullscreen
+      ? 0
+      : parseFloat(rootStyle.getPropertyValue('--reader-topbar-height')) || 64;
+    const annotH = parseFloat(rootStyle.getPropertyValue('--annot-toolbar-height')) || 0;
+    return topbarH + annotH + 16;
+  }
+
+  function scrollElementIntoReaderView(el, behavior = 'instant') {
+    if (!el) return;
+    if (isVerticalMode()) {
+      const canvasEl = document.getElementById('reader-canvas');
+      if (!canvasEl) return;
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      const canvasRect = canvasEl.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const { scrolled } = getVerticalScrollInfo();
+      const targetCenterX = canvasRect.left + canvasRect.width / 2;
+      const elCenterX = elRect.left + elRect.width / 2;
+      scrollVerticalTo(scrolled + (targetCenterX - elCenterX), behavior);
+      return;
+    }
+    const canvasEl = document.getElementById('reader-canvas');
+    if (canvasEl) canvasEl.scrollLeft = 0;
+    const elRect = el.getBoundingClientRect();
+    const topEdge = getReaderHorizontalTopEdge();
+    const availableH = Math.max(120, window.innerHeight - topEdge);
+    const targetTop = Math.max(0, window.scrollY + elRect.top - topEdge - Math.min(120, availableH * 0.22));
+    window.scrollTo({ top: Math.round(targetTop), behavior });
+  }
+
+  function captureReadingPositionAnchor() {
+    const blocks = getReaderContentBlocks();
+    if (blocks.length === 0) return null;
+
+    if (isVerticalMode()) {
+      const canvasEl = document.getElementById('reader-canvas');
+      if (!canvasEl) return null;
+      const canvasRect = canvasEl.getBoundingClientRect();
+      const cs = window.getComputedStyle(canvasEl);
+      const padRight = parseFloat(cs.paddingRight) || 0;
+      const rightEdge = canvasRect.right - padRight - 12;
+
+      for (let i = 0; i < blocks.length; i++) {
+        const rect = blocks[i].getBoundingClientRect();
+        if (rect.width <= 0 && rect.height <= 0) continue;
+        if (rect.left < rightEdge) {
+          const progress = Math.max(0, Math.min(1, (rect.right - rightEdge) / Math.max(1, rect.width)));
+          return { blockIndex: i, progress };
+        }
+      }
+      return { blockIndex: blocks.length - 1, progress: 0 };
+    }
+
+    const topEdge = getReaderHorizontalTopEdge();
+    for (let i = 0; i < blocks.length; i++) {
+      const rect = blocks[i].getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) continue;
+      if (rect.bottom > topEdge) {
+        const progress = Math.max(0, Math.min(1, (topEdge - rect.top) / Math.max(1, rect.height)));
+        return { blockIndex: i, progress };
+      }
+    }
+    return { blockIndex: blocks.length - 1, progress: 0 };
+  }
+
+  function restoreReadingPositionAnchor(anchor, fallbackScrollPercent = 0) {
+    const canvasEl = document.getElementById('reader-canvas');
+    const blocks = getReaderContentBlocks();
+    const targetBlock =
+      anchor && typeof anchor.blockIndex === 'number' && blocks[anchor.blockIndex]
+        ? blocks[anchor.blockIndex]
+        : null;
+
+    if (isVerticalMode()) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      if (targetBlock && canvasEl) {
+        const canvasRect = canvasEl.getBoundingClientRect();
+        const cs = window.getComputedStyle(canvasEl);
+        const padRight = parseFloat(cs.paddingRight) || 0;
+        const rightEdge = canvasRect.right - padRight - 12;
+        const blockRect = targetBlock.getBoundingClientRect();
+        const { scrolled } = getVerticalScrollInfo();
+        const progress = Math.max(0, Math.min(1, anchor.progress || 0));
+        const anchorX = blockRect.right - progress * blockRect.width;
+        scrollVerticalTo(scrolled + (rightEdge - anchorX), 'instant');
+        return;
+      }
+      const { maxScroll } = getVerticalScrollInfo();
+      scrollVerticalTo(Math.round((fallbackScrollPercent / 100) * maxScroll), 'instant');
+      return;
+    }
+
+    if (canvasEl) canvasEl.scrollLeft = 0;
+    if (targetBlock) {
+      const topEdge = getReaderHorizontalTopEdge();
+      const blockRect = targetBlock.getBoundingClientRect();
+      const progress = Math.max(0, Math.min(1, anchor.progress || 0));
+      const targetTop = Math.max(0, window.scrollY + blockRect.top + progress * blockRect.height - topEdge);
+      window.scrollTo({ top: Math.round(targetTop), behavior: 'instant' });
+      return;
+    }
+    const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    window.scrollTo({
+      top: Math.round((fallbackScrollPercent / 100) * maxScroll),
+      behavior: 'instant'
+    });
+  }
+
+  function getCurrentStrokeWritingMode() {
+    return isVerticalMode() ? 'vertical' : 'horizontal';
+  }
+
+  function clamp01(v) {
+    return Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));
+  }
+
+  function clampNum(v, min, max) {
+    return Math.max(min, Math.min(max, Number.isFinite(v) ? v : min));
+  }
+
+  function toLogicalUV(px, py, blockRect, writingMode) {
+    const bw = Math.max(1, blockRect.width);
+    const bh = Math.max(1, blockRect.height);
+    if (writingMode === 'vertical') {
+      return {
+        u: (py - blockRect.top) / bh,
+        v: (blockRect.left + bw - px) / bw
+      };
+    }
+    return {
+      u: (px - blockRect.left) / bw,
+      v: (py - blockRect.top) / bh
+    };
+  }
+
+  function fromLogicalUV(u, v, blockRect, writingMode) {
+    const bw = Math.max(1, blockRect.width);
+    const bh = Math.max(1, blockRect.height);
+    if (writingMode === 'vertical') {
+      return [blockRect.left + bw - v * bw, blockRect.top + u * bh];
+    }
+    return [blockRect.left + u * bw, blockRect.top + v * bh];
+  }
+
+  function isLinearTextStroke(pixelPoints, writingMode, tool) {
+    if (tool === 'highlighter') return true;
+    if (!Array.isArray(pixelPoints) || pixelPoints.length < 2) return false;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const [x, y] of pixelPoints) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const dx = maxX - minX;
+    const dy = maxY - minY;
+    const primary = writingMode === 'vertical' ? dy : dx;
+    const secondary = writingMode === 'vertical' ? dx : dy;
+    return primary >= 36 && primary >= Math.max(1, secondary) * 3.2;
+  }
+
+  function getTextCharOffsetInBlock(block, targetNode, targetOffset) {
+    if (!block || !targetNode || !block.contains(targetNode)) return null;
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, null);
+    let offset = 0;
+    let node;
+    while ((node = walker.nextNode())) {
+      if (node === targetNode) {
+        return offset + Math.max(0, Math.min(targetOffset, (node.nodeValue || '').length));
+      }
+      offset += (node.nodeValue || '').length;
+    }
+    return null;
+  }
+
+  function locateTextPositionInBlock(block, charOffset) {
+    if (!block) return null;
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, null);
+    let remaining = Math.max(0, Math.floor(charOffset || 0));
+    let lastNode = null;
+    let node;
+    while ((node = walker.nextNode())) {
+      const len = (node.nodeValue || '').length;
+      if (len === 0) continue;
+      lastNode = node;
+      if (remaining < len) {
+        return { node, offset: remaining, len };
+      }
+      remaining -= len;
+    }
+    if (lastNode) {
+      const len = (lastNode.nodeValue || '').length;
+      return { node: lastNode, offset: Math.max(0, len - 1), len };
+    }
+    return null;
+  }
+
+  function caretPointToBlockChar(clientX, clientY, blocks) {
+    if (!blocks || blocks.length === 0) return null;
+    let textNode = null;
+    let textOffset = 0;
+    try {
+      if (typeof document.caretPositionFromPoint === 'function') {
+        const pos = document.caretPositionFromPoint(clientX, clientY);
+        if (pos && pos.offsetNode) {
+          textNode = pos.offsetNode;
+          textOffset = pos.offset || 0;
+        }
+      } else if (typeof document.caretRangeFromPoint === 'function') {
+        const range = document.caretRangeFromPoint(clientX, clientY);
+        if (range && range.startContainer) {
+          textNode = range.startContainer;
+          textOffset = range.startOffset || 0;
+        }
+      }
+    } catch (_) {
+      return null;
+    }
+    if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return null;
+
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks[i];
+      if (!blk.contains(textNode)) continue;
+      const len = (textNode.nodeValue || '').length;
+      if (len === 0) return null;
+      const clampedOff = Math.max(0, Math.min(textOffset, len - 1));
+      try {
+        const r = document.createRange();
+        r.setStart(textNode, clampedOff);
+        r.setEnd(textNode, Math.min(len, clampedOff + 1));
+        const cRect = r.getBoundingClientRect();
+        if (cRect.width > 0 || cRect.height > 0) {
+          const cx = cRect.left + cRect.width / 2;
+          const cy = cRect.top + cRect.height / 2;
+          if (Math.hypot(cx - clientX, cy - clientY) > 90) {
+            return null;
+          }
+        }
+      } catch (_) {}
+      const charOffset = getTextCharOffsetInBlock(blk, textNode, clampedOff);
+      if (charOffset !== null) {
+        return { blockIndex: i, charOffset };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  function resolveCharPointInStage(blockIndex, charOffset, blocks, stageRect) {
+    const block = blocks && blocks[blockIndex];
+    if (!block) return null;
+    const pos = locateTextPositionInBlock(block, charOffset);
+    if (!pos) return null;
+    try {
+      const r = document.createRange();
+      const start = Math.max(0, Math.min(pos.offset, pos.len - 1));
+      const end = Math.min(pos.len, start + 1);
+      r.setStart(pos.node, start);
+      r.setEnd(pos.node, end);
+      const rect = r.getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) return null;
+      return [rect.left + rect.width / 2 - stageRect.left, rect.top + rect.height / 2 - stageRect.top];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function resolveSpanRectsInStage(startAnchor, endAnchor, blocks, stageRect) {
+    if (!startAnchor || !endAnchor || !blocks || blocks.length === 0) return null;
+    let a = startAnchor;
+    let b = endAnchor;
+    if (
+      a.blockIndex > b.blockIndex ||
+      (a.blockIndex === b.blockIndex && (a.charOffset || 0) > (b.charOffset || 0))
+    ) {
+      a = endAnchor;
+      b = startAnchor;
+    }
+    const startBlk = blocks[a.blockIndex];
+    const endBlk = blocks[b.blockIndex];
+    if (!startBlk || !endBlk) return null;
+    const startPos = locateTextPositionInBlock(startBlk, a.charOffset || 0);
+    const endPos = locateTextPositionInBlock(endBlk, b.charOffset || 0);
+    if (!startPos || !endPos) return null;
+    try {
+      const range = document.createRange();
+      range.setStart(startPos.node, Math.max(0, Math.min(startPos.offset, startPos.len)));
+      range.setEnd(endPos.node, Math.min(endPos.len, endPos.offset + 1));
+      const rects = Array.from(range.getClientRects())
+        .filter((r) => r.width >= 1 && r.height >= 1)
+        .map((r) => ({
+          left: r.left - stageRect.left,
+          top: r.top - stageRect.top,
+          width: r.width,
+          height: r.height
+        }));
+      return rects.length > 0 ? rects : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function captureStrokeAnchor(pixelPoints, writingMode, tool, stageEl, svgEl) {
+    const blocks = getReaderContentBlocks();
+    if (!stageEl || blocks.length === 0 || !pixelPoints || pixelPoints.length < 2) return null;
+
+    const stageRect = stageEl.getBoundingClientRect();
+    let sumX = 0;
+    let sumY = 0;
+    for (const [x, y] of pixelPoints) {
+      sumX += x;
+      sumY += y;
+    }
+    const cx = sumX / pixelPoints.length;
+    const cy = sumY / pixelPoints.length;
+
+    const blockRects = blocks.map((blk) => {
+      const r = blk.getBoundingClientRect();
+      return {
+        left: r.left - stageRect.left,
+        top: r.top - stageRect.top,
+        width: r.width,
+        height: r.height
+      };
+    });
+
+    // Pierce #handwriting-svg synchronously for <0.2ms to sample exact underlying text characters
+    let centerCaret = null;
+    let startCaret = null;
+    let endCaret = null;
+    const prevPe = svgEl ? svgEl.style.pointerEvents : '';
+    try {
+      if (svgEl) svgEl.style.pointerEvents = 'none';
+      const firstPt = pixelPoints[0];
+      const lastPt = pixelPoints[pixelPoints.length - 1];
+      centerCaret = caretPointToBlockChar(stageRect.left + cx, stageRect.top + cy, blocks);
+      startCaret = caretPointToBlockChar(stageRect.left + firstPt[0], stageRect.top + firstPt[1], blocks);
+      endCaret = caretPointToBlockChar(stageRect.left + lastPt[0], stageRect.top + lastPt[1], blocks);
+    } finally {
+      if (svgEl) svgEl.style.pointerEvents = prevPe;
+    }
+
+    // Choose anchor block: prefer caret block, otherwise nearest block by distance to centroid
+    let blockIndex = centerCaret
+      ? centerCaret.blockIndex
+      : startCaret
+      ? startCaret.blockIndex
+      : -1;
+
+    if (blockIndex < 0 || !blockRects[blockIndex]) {
+      let bestIdx = 0;
+      let bestDistSq = Infinity;
+      for (let i = 0; i < blockRects.length; i++) {
+        const r = blockRects[i];
+        const nearX = clampNum(cx, r.left, r.left + r.width);
+        const nearY = clampNum(cy, r.top, r.top + r.height);
+        const dSq = (cx - nearX) * (cx - nearX) + (cy - nearY) * (cy - nearY);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestIdx = i;
+        }
+      }
+      blockIndex = bestIdx;
+    }
+
+    const bRect = blockRects[blockIndex];
+    const uvCenter = toLogicalUV(cx, cy, bRect, writingMode);
+    const charOffset =
+      centerCaret && centerCaret.blockIndex === blockIndex
+        ? centerCaret.charOffset
+        : startCaret && startCaret.blockIndex === blockIndex
+        ? startCaret.charOffset
+        : null;
+
+    const charBasePt =
+      charOffset !== null
+        ? resolveCharPointInStage(blockIndex, charOffset, blocks, stageRect)
+        : null;
+    const basePt = charBasePt || [cx, cy];
+
+    const localOffsets = pixelPoints.map(([x, y]) => [
+      Number((x - basePt[0]).toFixed(1)),
+      Number((y - basePt[1]).toFixed(1))
+    ]);
+
+    const isLinear = isLinearTextStroke(pixelPoints, writingMode, tool);
+    const uvPoints = isLinear
+      ? pixelPoints.map(([x, y]) => {
+          const uv = toLogicalUV(x, y, bRect, writingMode);
+          return [Number(uv.u.toFixed(4)), Number(uv.v.toFixed(4))];
+        })
+      : null;
+
+    const anchor = {
+      blockIndex,
+      u: Number(uvCenter.u.toFixed(4)),
+      v: Number(uvCenter.v.toFixed(4)),
+      isLinear,
+      localOffsets
+    };
+    if (charOffset !== null) {
+      anchor.charOffset = charOffset;
+    }
+    if (isLinear && uvPoints) {
+      anchor.uvPoints = uvPoints;
+    }
+    if (
+      isLinear &&
+      startCaret &&
+      endCaret &&
+      (startCaret.blockIndex !== endCaret.blockIndex ||
+        Math.abs(startCaret.charOffset - endCaret.charOffset) >= 1)
+    ) {
+      anchor.startAnchor = startCaret;
+      anchor.endAnchor = endCaret;
+    }
+    return anchor;
+  }
+
+  function projectStrokePolylines(stroke, stageEl, stageWidth, stageHeight, blocksCache, stageRectCache) {
+    const w = Math.max(1, stageWidth);
+    const h = Math.max(1, stageHeight);
+    const rawPts = Array.isArray(stroke?.points) ? stroke.points : [];
+    if (rawPts.length < 2) return [];
+
+    const currentMode = getCurrentStrokeWritingMode();
+    const nativeMode = stroke.writingMode === 'vertical' ? 'vertical' : 'horizontal';
+    const sameMode = nativeMode === currentMode;
+    const isComic = isComicBookActive();
+
+    if (isComic || !stroke.anchor || typeof stroke.anchor.blockIndex !== 'number') {
+      if (sameMode) {
+        return [rawPts.map(([nx, ny]) => [nx * w, ny * h])];
+      }
+      if (nativeMode === 'horizontal' && currentMode === 'vertical') {
+        return [rawPts.map(([nx, ny]) => [(1 - clamp01(ny)) * w, clamp01(nx) * h])];
+      }
+      return [rawPts.map(([nx, ny]) => [clamp01(ny) * w, (1 - clamp01(nx)) * h])];
+    }
+
+    const blocks = blocksCache || getReaderContentBlocks();
+    const stageRect = stageRectCache || stageEl.getBoundingClientRect();
+    const anchor = stroke.anchor;
+    const targetBlock = blocks[anchor.blockIndex] || null;
+    const blockRect = targetBlock
+      ? (() => {
+          const r = targetBlock.getBoundingClientRect();
+          return {
+            left: r.left - stageRect.left,
+            top: r.top - stageRect.top,
+            width: r.width,
+            height: r.height
+          };
+        })()
+      : null;
+
+    if (sameMode) {
+      const ss = stroke.stageSize;
+      const sameSize =
+        ss && Math.abs((ss.w || 0) - w) <= 2 && Math.abs((ss.h || 0) - h) <= 2;
+      if (sameSize || !blockRect) {
+        return [rawPts.map(([nx, ny]) => [nx * w, ny * h])];
+      }
+      if (
+        anchor.isLinear &&
+        anchor.startAnchor &&
+        anchor.endAnchor
+      ) {
+        const rects = resolveSpanRectsInStage(anchor.startAnchor, anchor.endAnchor, blocks, stageRect);
+        if (rects && rects.length > 0) {
+          const isHighlight = stroke.tool === 'highlighter';
+          const lines = rects.map((r) => {
+            if (currentMode === 'vertical') {
+              const x = isHighlight ? r.left + r.width / 2 : r.left + 2;
+              return [[x, r.top], [x, r.top + r.height]];
+            }
+            const y = isHighlight ? r.top + r.height / 2 : r.top + r.height - 2;
+            return [[r.left, y], [r.left + r.width, y]];
+          });
+          if (lines.length > 0) return lines;
+        }
+      }
+      if (Array.isArray(anchor.localOffsets) && anchor.localOffsets.length === rawPts.length) {
+        const charPt =
+          typeof anchor.charOffset === 'number'
+            ? resolveCharPointInStage(anchor.blockIndex, anchor.charOffset, blocks, stageRect)
+            : null;
+        const basePt = charPt || fromLogicalUV(anchor.u ?? 0.5, anchor.v ?? 0.5, blockRect, currentMode);
+        return [
+          anchor.localOffsets.map(([dx, dy]) => [
+            clampNum(basePt[0] + dx, 0, w),
+            clampNum(basePt[1] + dy, 0, h)
+          ])
+        ];
+      }
+      return [rawPts.map(([nx, ny]) => [nx * w, ny * h])];
+    }
+
+    // Opposite writingMode: project cleanly onto the exact anchored text/paragraph without mutating stored data
+    if (anchor.isLinear && anchor.startAnchor && anchor.endAnchor) {
+      const rects = resolveSpanRectsInStage(anchor.startAnchor, anchor.endAnchor, blocks, stageRect);
+      if (rects && rects.length > 0) {
+        const isHighlight = stroke.tool === 'highlighter';
+        const lines = rects.map((r) => {
+          if (currentMode === 'vertical') {
+            const x = isHighlight ? r.left + r.width / 2 : r.left + 2;
+            return [[x, r.top], [x, r.top + r.height]];
+          }
+          const y = isHighlight ? r.top + r.height / 2 : r.top + r.height - 2;
+          return [[r.left, y], [r.left + r.width, y]];
+        });
+        if (lines.length > 0) return lines;
+      }
+    }
+
+    if (anchor.isLinear && blockRect && Array.isArray(anchor.uvPoints) && anchor.uvPoints.length >= 2) {
+      return [
+        anchor.uvPoints.map(([u, v]) => {
+          const [x, y] = fromLogicalUV(u, v, blockRect, currentMode);
+          return [clampNum(x, 0, w), clampNum(y, 0, h)];
+        })
+      ];
+    }
+
+    if (blockRect && Array.isArray(anchor.localOffsets) && anchor.localOffsets.length >= 2) {
+      const charPt =
+        typeof anchor.charOffset === 'number'
+          ? resolveCharPointInStage(anchor.blockIndex, anchor.charOffset, blocks, stageRect)
+          : null;
+      const basePt = charPt || fromLogicalUV(anchor.u ?? 0.5, anchor.v ?? 0.5, blockRect, currentMode);
+      return [
+        anchor.localOffsets.map(([dx, dy]) => [
+          clampNum(basePt[0] + dx, 0, w),
+          clampNum(basePt[1] + dy, 0, h)
+        ])
+      ];
+    }
+
+    if (nativeMode === 'horizontal' && currentMode === 'vertical') {
+      return [rawPts.map(([nx, ny]) => [(1 - clamp01(ny)) * w, clamp01(nx) * h])];
+    }
+    return [rawPts.map(([nx, ny]) => [clamp01(ny) * w, (1 - clamp01(nx)) * h])];
+  }
+
+  function distancePointToSegmentSq(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq <= 0.0001) {
+      const ddx = px - x1;
+      const ddy = py - y1;
+      return ddx * ddx + ddy * ddy;
+    }
+    const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+    const projX = x1 + t * dx;
+    const projY = y1 + t * dy;
+    const ddx = px - projX;
+    const ddy = py - projY;
+    return ddx * ddx + ddy * ddy;
+  }
+
+  let handwritingSyncRaf = null;
+  function scheduleHandwritingSvgSync() {
+    if (state.isDrawingStroke) return;
+    if (handwritingSyncRaf) cancelAnimationFrame(handwritingSyncRaf);
+    handwritingSyncRaf = requestAnimationFrame(() => {
+      handwritingSyncRaf = null;
+      if (state.isDrawingStroke) return;
+      renderChapterHandwritingSVG();
+    });
+  }
+
+  let handwritingStageResizeObserver = null;
+  let lastObservedStageKey = '';
+  function initHandwritingStageObserver() {
+    if (handwritingStageResizeObserver || typeof ResizeObserver !== 'function') return;
+    const stageEl = document.getElementById('chapter-stage');
+    if (!stageEl) return;
+    handwritingStageResizeObserver = new ResizeObserver((entries) => {
+      if (state.isDrawingStroke) return;
+      const readerView = document.getElementById('reader-view');
+      if (!readerView || !readerView.classList.contains('active')) return;
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      const w = Math.round(entry.contentRect.width);
+      const h = Math.round(entry.contentRect.height);
+      const key = `${w}x${h}:${getCurrentStrokeWritingMode()}`;
+      if (key === lastObservedStageKey || (w <= 0 && h <= 0)) return;
+      lastObservedStageKey = key;
+      scheduleHandwritingSvgSync();
+    });
+    handwritingStageResizeObserver.observe(stageEl);
+  }
+
+  // Handwriting SVG Vector Layer (Anchored + Cross-WritingMode Projection)
   function renderChapterHandwritingSVG() {
     const svgEl = document.getElementById('handwriting-svg');
     const stageEl = document.getElementById('chapter-stage');
@@ -6530,18 +7182,27 @@
       Math.round(rect.height) || stageEl.scrollHeight || stageEl.clientHeight || 900
     );
     svgEl.setAttribute('viewBox', `0 0 ${stageWidth} ${stageHeight}`);
+    lastObservedStageKey = `${stageWidth}x${stageHeight}:${getCurrentStrokeWritingMode()}`;
 
+    if (strokes.length === 0) return;
+
+    const blocks = getReaderContentBlocks();
     strokes.forEach((st) => {
-      if (!st.points || st.points.length < 2) return;
+      const polylines = projectStrokePolylines(st, stageEl, stageWidth, stageHeight, blocks, rect);
+      if (!polylines || polylines.length === 0) return;
+
+      const dParts = [];
+      for (const poly of polylines) {
+        if (!poly || poly.length < 2) continue;
+        const seg = poly
+          .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt[0].toFixed(1)} ${pt[1].toFixed(1)}`)
+          .join(' ');
+        dParts.push(seg);
+      }
+      if (dParts.length === 0) return;
+
       const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      const d = st.points
-        .map((pt, idx) => {
-          const x = (pt[0] * stageWidth).toFixed(1);
-          const y = (pt[1] * stageHeight).toFixed(1);
-          return `${idx === 0 ? 'M' : 'L'} ${x} ${y}`;
-        })
-        .join(' ');
-      path.setAttribute('d', d);
+      path.setAttribute('d', dParts.join(' '));
       path.dataset.strokeId = st.id;
       const hex = STROKE_COLORS[st.color] || STROKE_COLORS.yellow;
       if (st.tool === 'highlighter') {
@@ -6690,7 +7351,18 @@
           return;
         }
         closeDrawer();
-        loadAndRenderChapter(hl.chapterIndex || 0, hl.scrollPercent || 0);
+        const targetChIdx = hl.chapterIndex || 0;
+        if (state.currentChapter && state.currentChapter.index === targetChIdx) {
+          const targetMark = document.querySelector(
+            `#chapter-body mark.reader-highlight[data-hl-id="${CSS.escape(hl.id)}"]`
+          );
+          if (targetMark) {
+            scrollElementIntoReaderView(targetMark, isEinkActive() ? 'instant' : 'smooth');
+            updateScrollRibbon();
+            return;
+          }
+        }
+        loadAndRenderChapter(targetChIdx, hl.scrollPercent || 0, { highlightId: hl.id });
       });
 
       listEl.appendChild(card);
@@ -7051,6 +7723,18 @@
         document.documentElement.style.setProperty('--reader-topbar-height', `${Math.ceil(rect.height)}px`);
       }
     }
+    const annotToolbar = document.getElementById('annotation-toolbar');
+    let annotH = 0;
+    if (annotToolbar && window.getComputedStyle(annotToolbar).display !== 'none') {
+      const aRect = annotToolbar.getBoundingClientRect();
+      const cs = window.getComputedStyle(annotToolbar);
+      const mt = parseFloat(cs.marginTop) || 0;
+      const mb = parseFloat(cs.marginBottom) || 0;
+      if (aRect.height > 0) {
+        annotH = Math.ceil(aRect.height + mt + mb);
+      }
+    }
+    document.documentElement.style.setProperty('--annot-toolbar-height', `${annotH}px`);
   }
 
   function updateFullscreenHUDInfo() {
@@ -7344,6 +8028,14 @@
     const isReading =
       document.getElementById('reader-view').classList.contains('active') && state.currentChapter;
     const currentScrollPct = isReading ? calculateCurrentScrollPercent() : 0;
+    const readingAnchor = isReading ? captureReadingPositionAnchor() : null;
+
+    const selPopover = document.getElementById('text-selection-popover');
+    const editingHlId =
+      selPopover && selPopover.classList.contains('open') ? state.editingHighlightId : null;
+    if (selPopover && selPopover.classList.contains('open') && !editingHlId) {
+      hideSelectionPopover();
+    }
 
     state.settings.writingMode = newMode === 'vertical' ? 'vertical' : 'horizontal';
     applyReaderSettingsToDOM();
@@ -7357,29 +8049,41 @@
 
     if (isReading) {
       state.isRestoringScroll = true;
+      const canvasEl = document.getElementById('reader-canvas');
+      if (canvasEl) {
+        // Force synchronous reflow so stage dimensions and scroll limits are final immediately
+        void canvasEl.offsetWidth;
+      }
+      restoreReadingPositionAnchor(readingAnchor, currentScrollPct);
+      renderChapterHandwritingSVG();
+      updateScrollRibbon();
+
       requestAnimationFrame(() => {
-        if (isVerticalMode()) {
-          window.scrollTo({ top: 0, behavior: 'instant' });
-          const { maxScroll } = getVerticalScrollInfo();
-          scrollVerticalTo(Math.round((currentScrollPct / 100) * maxScroll), 'instant');
-        } else {
-          const maxScroll = Math.max(
-            0,
-            document.documentElement.scrollHeight - window.innerHeight
-          );
-          window.scrollTo({
-            top: Math.round((currentScrollPct / 100) * maxScroll),
-            behavior: 'instant'
-          });
-        }
+        syncReaderViewportHeight();
+        restoreReadingPositionAnchor(readingAnchor, currentScrollPct);
         renderChapterHandwritingSVG();
         updateScrollRibbon();
+
+        if (editingHlId && state.currentBook) {
+          const markEl = document.querySelector(
+            `#chapter-body mark.reader-highlight[data-hl-id="${CSS.escape(editingHlId)}"]`
+          );
+          const bookAnnot = getBookAnnotations(state.currentBook.id);
+          const existingHl = bookAnnot.highlights.find((h) => h.id === editingHlId);
+          if (markEl && existingHl) {
+            showSelectionPopover(markEl.getBoundingClientRect(), existingHl.text, existingHl);
+          } else {
+            hideSelectionPopover();
+          }
+        }
+
         setTimeout(() => {
           state.isRestoringScroll = false;
+          renderChapterHandwritingSVG();
           updateReaderPageIndicator();
           if (state.readerFullscreen) updateFullscreenHUDInfo();
           scheduleProgressSync();
-        }, 280);
+        }, 120);
       });
     }
   }
@@ -8283,6 +8987,7 @@
         const noteInput = document.getElementById('sel-note-input');
         if (noteEditor) {
           noteEditor.style.display = 'flex';
+          clampSelectionPopoverToViewport();
           noteInput?.focus();
         }
       });
@@ -8327,17 +9032,24 @@
     // Annotation & E-Reader Handwriting Toolbar Controls
     const readerAnnotBtn = document.getElementById('reader-annotate-btn');
     const annotToolbar = document.getElementById('annotation-toolbar');
+    const setAnnotToolbarOpen = (open) => {
+      if (!annotToolbar) return;
+      state.annotToolbarOpen = Boolean(open);
+      annotToolbar.classList.toggle('open', state.annotToolbarOpen);
+      annotToolbar.style.display = state.annotToolbarOpen ? 'flex' : 'none';
+      if (state.annotToolbarOpen) {
+        setAnnotationTool('highlighter');
+      } else {
+        setAnnotationTool('read');
+      }
+      syncReaderViewportHeight();
+      scheduleHandwritingSvgSync();
+    };
     if (readerAnnotBtn && annotToolbar) {
       readerAnnotBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const isOpen = annotToolbar.style.display !== 'none';
-        if (isOpen) {
-          annotToolbar.style.display = 'none';
-          setAnnotationTool('read');
-        } else {
-          annotToolbar.style.display = 'flex';
-          setAnnotationTool('highlighter');
-        }
+        const isOpen = window.getComputedStyle(annotToolbar).display !== 'none';
+        setAnnotToolbarOpen(!isOpen);
       });
     }
 
@@ -8407,14 +9119,14 @@
     if (annotCloseBtn && annotToolbar) {
       annotCloseBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        annotToolbar.style.display = 'none';
-        setAnnotationTool('read');
+        setAnnotToolbarOpen(false);
       });
     }
 
     // Handwriting SVG Pointer Events (Stylus / Apple Pencil / E-Reader Pen / Touch / Mouse)
     const svgEl = document.getElementById('handwriting-svg');
     const stageEl = document.getElementById('chapter-stage');
+    initHandwritingStageObserver();
     if (svgEl && stageEl) {
       let currentPoints = [];
       let activePathEl = null;
@@ -8436,19 +9148,31 @@
         if (strokes.length === 0) return;
 
         const rect = stageEl.getBoundingClientRect();
-        const w = Math.max(1, rect.width);
-        const h = Math.max(1, rect.height);
+        const w = Math.max(1, Math.round(rect.width) || stageEl.scrollWidth || stageEl.clientWidth || 720);
+        const h = Math.max(1, Math.round(rect.height) || stageEl.scrollHeight || stageEl.clientHeight || 900);
         const px = nx * w;
         const py = ny * h;
         const hitRadiusSq = 22 * 22;
+        const blocks = getReaderContentBlocks();
 
         const beforeLen = strokes.length;
         bookAnnot.strokes[chIdx] = strokes.filter((st) => {
-          return !st.points.some((pt) => {
-            const dx = pt[0] * w - px;
-            const dy = pt[1] * h - py;
-            return dx * dx + dy * dy <= hitRadiusSq;
-          });
+          const polylines = projectStrokePolylines(st, stageEl, w, h, blocks, rect);
+          for (const poly of polylines) {
+            for (let i = 0; i < poly.length; i++) {
+              const p1 = poly[i];
+              const dx = p1[0] - px;
+              const dy = p1[1] - py;
+              if (dx * dx + dy * dy <= hitRadiusSq) return false;
+              if (i + 1 < poly.length) {
+                const p2 = poly[i + 1];
+                if (distancePointToSegmentSq(px, py, p1[0], p1[1], p2[0], p2[1]) <= hitRadiusSq) {
+                  return false;
+                }
+              }
+            }
+          }
+          return true;
         });
 
         if (bookAnnot.strokes[chIdx].length !== beforeLen) {
@@ -8541,13 +9265,35 @@
           if (!Array.isArray(bookAnnot.strokes[chIdx])) {
             bookAnnot.strokes[chIdx] = [];
           }
-          bookAnnot.strokes[chIdx].push({
+          const sRect = stageEl.getBoundingClientRect();
+          const stageWidth = Math.max(
+            1,
+            Math.round(sRect.width) || stageEl.scrollWidth || stageEl.clientWidth || 720
+          );
+          const stageHeight = Math.max(
+            1,
+            Math.round(sRect.height) || stageEl.scrollHeight || stageEl.clientHeight || 900
+          );
+          const writingMode = getCurrentStrokeWritingMode();
+          const tool = state.annotTool === 'highlighter' ? 'highlighter' : 'pen';
+          const pixelPoints = currentPoints.map(([nx, ny]) => [nx * stageWidth, ny * stageHeight]);
+          const anchor = isComicBookActive()
+            ? null
+            : captureStrokeAnchor(pixelPoints, writingMode, tool, stageEl, svgEl);
+
+          const strokeRecord = {
             id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            tool: state.annotTool === 'highlighter' ? 'highlighter' : 'pen',
+            tool,
             color: state.annotColor || 'yellow',
+            writingMode,
+            stageSize: { w: stageWidth, h: stageHeight },
             points: currentPoints,
             createdAt: new Date().toISOString()
-          });
+          };
+          if (anchor) {
+            strokeRecord.anchor = anchor;
+          }
+          bookAnnot.strokes[chIdx].push(strokeRecord);
           pushCloudSync();
           renderDrawerNotes();
         } else if (activePathEl) {
@@ -8985,6 +9731,7 @@
     window.addEventListener('resize', () => {
       syncReaderViewportHeight();
       updateReaderPageIndicator();
+      scheduleHandwritingSvgSync();
       if (state.readerFullscreen) updateFullscreenHUDInfo();
       if (state.readerFullscreen && isComicBookActive() && state.currentComicPages.length > 0) {
         scheduleComicSvgRefresh();
@@ -8994,6 +9741,7 @@
       setTimeout(() => {
         syncReaderViewportHeight();
         updateReaderPageIndicator();
+        scheduleHandwritingSvgSync();
         if (state.readerFullscreen) updateFullscreenHUDInfo();
         if (state.readerFullscreen && isComicBookActive() && state.currentComicPages.length > 0) {
           scheduleComicSvgRefresh();

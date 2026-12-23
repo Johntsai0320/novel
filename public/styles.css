@@ -214,8 +214,8 @@ body.eink-mode .reader-canvas-wrapper.comic-reader-canvas {
 }
 
 body.eink-mode .reader-canvas-wrapper.vertical-mode {
-  height: calc(100vh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 96px));
-  height: calc(100dvh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 96px));
+  height: calc(100vh - var(--reader-topbar-height, 64px) - var(--annot-toolbar-height, 0px) - var(--eink-bottom-safe, 96px));
+  height: calc(100dvh - var(--reader-topbar-height, 64px) - var(--annot-toolbar-height, 0px) - var(--eink-bottom-safe, 96px));
   padding-bottom: calc(3.25rem + env(safe-area-inset-bottom, 0px));
 }
 
@@ -244,6 +244,10 @@ body.eink-mode mark.reader-highlight.hl-pink {
 /* BOOX EMR Stylus palm-rejection: allow finger pan-y scrolling while stylus writes */
 .handwriting-svg.stylus-only-mode {
   touch-action: pan-y !important;
+}
+
+.reader-canvas-wrapper.vertical-mode .handwriting-svg.stylus-only-mode {
+  touch-action: pan-x !important;
 }
 
 /* Base Reset */
@@ -1332,7 +1336,6 @@ button {
   max-width: var(--reader-max-width);
   margin: 0 auto;
   padding: 2.5rem 1.5rem calc(6.5rem + var(--eink-bottom-safe, 0px) + env(safe-area-inset-bottom, 0px));
-  transition: max-width var(--transition-med);
 }
 
 .chapter-header {
@@ -1949,6 +1952,7 @@ body.reader-fullscreen .settings-popover {
   left: 0;
   width: 100%;
   height: 100%;
+  writing-mode: horizontal-tb;
   z-index: 25;
   pointer-events: none;
   overflow: visible;
@@ -2186,8 +2190,8 @@ mark.reader-highlight.has-note::after {
   font-feature-settings: "vert" 1, "vrt2" 1;
   max-width: 100vw;
   width: 100%;
-  height: calc(100vh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 0px));
-  height: calc(100dvh - var(--reader-topbar-height, 64px) - var(--eink-bottom-safe, 0px));
+  height: calc(100vh - var(--reader-topbar-height, 64px) - var(--annot-toolbar-height, 0px) - var(--eink-bottom-safe, 0px));
+  height: calc(100dvh - var(--reader-topbar-height, 64px) - var(--annot-toolbar-height, 0px) - var(--eink-bottom-safe, 0px));
   margin: 0;
   padding: 1.75rem 2.25rem calc(3.25rem + env(safe-area-inset-bottom, 0px));
   overflow-x: auto;
@@ -2288,6 +2292,12 @@ mark.reader-highlight.has-note::after {
 .reader-canvas-wrapper.vertical-mode mark.reader-highlight.hl-pink {
   border-bottom: none;
   border-left: 2px solid rgba(219, 39, 119, 0.65);
+}
+
+.reader-canvas-wrapper.vertical-mode mark.reader-highlight.has-note::after {
+  margin-left: 0;
+  margin-top: 2px;
+  vertical-align: baseline;
 }
 
 /* ==========================================================================
