@@ -146,6 +146,7 @@ body[data-theme="eink"] {
 }
 
 /* Global E-Ink / EinkBro Zero-Ghosting Mode */
+html.eink-mode,
 body.eink-mode,
 body.eink-mode * {
   transition: none !important;

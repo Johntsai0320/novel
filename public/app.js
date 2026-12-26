@@ -715,6 +715,36 @@
     return isEinkActive() ? 'instant' : 'smooth';
   }
 
+  function scrollWindowImmediate(topPx) {
+    const y = Math.max(0, Math.round(Number(topPx) || 0));
+    const root = document.documentElement;
+    const prevBehavior = root.style.scrollBehavior;
+    root.style.scrollBehavior = 'auto';
+    try {
+      window.scrollTo({ top: y, left: 0, behavior: 'instant' });
+    } catch (_) {
+      window.scrollTo(0, y);
+    }
+    if (Math.abs((window.scrollY || window.pageYOffset || 0) - y) > 2) {
+      root.scrollTop = y;
+      if (document.body) document.body.scrollTop = y;
+    }
+    root.style.scrollBehavior = prevBehavior;
+  }
+
+  function safeWindowScrollTo(topPx, behavior = 'auto') {
+    const y = Math.max(0, Math.round(Number(topPx) || 0));
+    if (behavior === 'instant' || behavior === 'auto') {
+      scrollWindowImmediate(y);
+      return;
+    }
+    try {
+      window.scrollTo({ top: y, left: 0, behavior });
+    } catch (_) {
+      scrollWindowImmediate(y);
+    }
+  }
+
   function getPageFlipOverlapRatio() {
     return 0.90;
   }
@@ -5502,6 +5532,12 @@
     scheduleProgressSync();
   }
 
+  function getChapterTitleByIndex(chIdx) {
+    const ch = state.currentBook?.chapters?.[chIdx];
+    if (!ch) return '';
+    return convertStr(ch.originalTitle || ch.title || '');
+  }
+
   function comicNextPage(options = {}) {
     const pages = state.currentComicPages || [];
     if (pages.length === 0) return false;
@@ -5510,8 +5546,10 @@
       goToComicPage(state.comicCurrentPage + step);
       return true;
     } else if (state.currentChapter && state.currentChapter.nextIndex !== null) {
-      loadAndRenderChapter(state.currentChapter.nextIndex, 0);
-      showToast(`已翻至下一話：${convertStr(state.currentChapter?.title || '')}`);
+      const targetIdx = state.currentChapter.nextIndex;
+      const targetTitle = getChapterTitleByIndex(targetIdx);
+      loadAndRenderChapter(targetIdx, 0);
+      showToast(`已翻至下一話：${targetTitle}`);
       return true;
     } else {
       if (!options.silentEnd) showToast('已是全書最後一頁');
@@ -5526,8 +5564,10 @@
     if (state.comicCurrentPage > 0) {
       goToComicPage(Math.max(0, state.comicCurrentPage - step));
     } else if (state.currentChapter && state.currentChapter.prevIndex !== null) {
-      loadAndRenderChapter(state.currentChapter.prevIndex, 100);
-      showToast(`已翻至上一話：${convertStr(state.currentChapter?.title || '')}`);
+      const targetIdx = state.currentChapter.prevIndex;
+      const targetTitle = getChapterTitleByIndex(targetIdx);
+      loadAndRenderChapter(targetIdx, 100);
+      showToast(`已翻至上一話末頁：${targetTitle}`);
     } else {
       showToast('已是第一話第一頁');
     }
@@ -5555,7 +5595,8 @@
     });
   }
 
-  function renderComicStage() {
+  function renderComicStage(options = {}) {
+    const startAtEnd = Boolean(options && options.startAtEnd);
     const bodyEl = document.getElementById('chapter-body');
     if (!bodyEl) return;
     bodyEl.innerHTML = '';
@@ -5667,7 +5708,8 @@
       const scrollContainer = document.createElement('div');
       scrollContainer.className = `comic-scroll-container ${fitClass}`;
       pages.forEach((p, idx) => {
-        scrollContainer.appendChild(buildPageEl(p, idx < 3));
+        const isEager = startAtEnd ? idx >= Math.max(0, pages.length - 3) : idx < 3;
+        scrollContainer.appendChild(buildPageEl(p, isEager));
       });
       bodyEl.appendChild(scrollContainer);
       return;
@@ -5831,8 +5873,13 @@
     state.inFlightPrefetches.set(key, task);
   }
 
+  let chapterRenderSeq = 0;
+  let chapterUserInteracted = false;
+
   async function loadAndRenderChapter(chapterIndex, targetScrollPercent = 0, options = {}) {
     if (!state.currentBook) return;
+    const renderSeq = ++chapterRenderSeq;
+    chapterUserInteracted = false;
     const bookId = state.currentBook.id;
     const clampedIndex = Math.max(
       0,
@@ -5850,6 +5897,7 @@
         document.getElementById('reader-chapter-subtitle').textContent = '章節串流讀取中...';
         if (state.inFlightPrefetches.has(chCacheKey)) {
           await state.inFlightPrefetches.get(chCacheKey).catch(() => {});
+          if (renderSeq !== chapterRenderSeq || !state.currentBook || state.currentBook.id !== bookId) return;
         }
         if (state.chapterCache.has(chCacheKey)) {
           chapterData = state.chapterCache.get(chCacheKey);
@@ -5859,6 +5907,7 @@
               convertMode
             )}`
           );
+          if (renderSeq !== chapterRenderSeq || !state.currentBook || state.currentBook.id !== bookId) return;
           chapterData = res.chapter;
           if (chapterData) {
             setLruCache(state.chapterCache, chCacheKey, chapterData, 64);
@@ -5886,6 +5935,7 @@
       };
     }
 
+    if (renderSeq !== chapterRenderSeq || !chapterData) return;
     state.currentChapter = chapterData;
     const isComic = isComicBookActive();
 
@@ -5972,7 +6022,7 @@
           initPage = initPage - (initPage % 2);
         }
         state.comicCurrentPage = initPage;
-        renderComicStage();
+        renderComicStage({ startAtEnd: targetScrollPercent >= 95 });
       } else {
         const notice = document.createElement('div');
         notice.style.cssText =
@@ -6155,10 +6205,9 @@
     // Highlight active chapter in TOC drawer
     highlightActiveTocItem();
 
-    // Restore target scroll position
-    state.isRestoringScroll = true;
     const targetHighlightId = options && options.highlightId ? options.highlightId : null;
-    requestAnimationFrame(() => {
+    const applyChapterScrollTarget = () => {
+      if (renderSeq !== chapterRenderSeq) return;
       const targetMark =
         targetHighlightId && !isComic
           ? document.querySelector(`#chapter-body mark.reader-highlight[data-hl-id="${CSS.escape(targetHighlightId)}"]`)
@@ -6170,43 +6219,80 @@
         if (isComicScrollTrapActive()) {
           parkComicScrollTrap();
         } else {
-          window.scrollTo({ top: 0, behavior: 'instant' });
+          scrollWindowImmediate(0);
         }
       } else if (isVerticalMode()) {
-        window.scrollTo({ top: 0, behavior: 'instant' });
+        scrollWindowImmediate(0);
         const { maxScroll } = getVerticalScrollInfo();
         const targetPx =
-          targetScrollPercent > 0 ? Math.round((targetScrollPercent / 100) * maxScroll) : 0;
+          targetScrollPercent >= 99
+            ? maxScroll
+            : targetScrollPercent > 0
+            ? Math.round((targetScrollPercent / 100) * maxScroll)
+            : 0;
         scrollVerticalTo(targetPx, 'instant');
       } else {
         const canvasEl = document.getElementById('reader-canvas');
         if (canvasEl) canvasEl.scrollLeft = 0;
         if (targetScrollPercent > 0) {
-          const maxScroll = Math.max(
-            0,
-            document.documentElement.scrollHeight - window.innerHeight
-          );
-          window.scrollTo({
-            top: Math.round((targetScrollPercent / 100) * maxScroll),
-            behavior: 'instant'
-          });
+          const viewportHeight = getEffectiveViewportHeight();
+          const maxScroll = Math.max(0, document.documentElement.scrollHeight - viewportHeight);
+          const targetPx =
+            targetScrollPercent >= 99
+              ? maxScroll
+              : Math.round((targetScrollPercent / 100) * maxScroll);
+          scrollWindowImmediate(targetPx);
         } else {
-          window.scrollTo({ top: 0, behavior: 'instant' });
+          scrollWindowImmediate(0);
         }
       }
       renderChapterHandwritingSVG();
       updateScrollRibbon();
-      setTimeout(() => {
-        state.isRestoringScroll = false;
-        scheduleProgressSync(true);
-        // Silently prefetch next & previous chapters for 0ms page-turn transitions
-        if (chapterData.nextIndex !== null) prefetchChapter(bookId, chapterData.nextIndex);
-        if (chapterData.prevIndex !== null) prefetchChapter(bookId, chapterData.prevIndex);
-      }, 60);
+    };
+
+    // Restore target scroll position (two-frame verify + image-load re-anchor for previous-chapter last page)
+    state.isRestoringScroll = true;
+    requestAnimationFrame(() => {
+      if (renderSeq !== chapterRenderSeq) return;
+      applyChapterScrollTarget();
+      requestAnimationFrame(() => {
+        if (renderSeq !== chapterRenderSeq) return;
+        if (!chapterUserInteracted) {
+          applyChapterScrollTarget();
+        }
+        setTimeout(() => {
+          if (renderSeq !== chapterRenderSeq) return;
+          state.isRestoringScroll = false;
+          scheduleProgressSync(true);
+          // Silently prefetch next & previous chapters for 0ms page-turn transitions
+          if (chapterData.nextIndex !== null) prefetchChapter(bookId, chapterData.nextIndex);
+          if (chapterData.prevIndex !== null) prefetchChapter(bookId, chapterData.prevIndex);
+        }, 60);
+      });
     });
+
+    // When entering a chapter at the last page (e.g. pressing Previous Page from next chapter),
+    // re-anchor to the bottom as lazy/eager illustrations or scroll-comic pages finish decoding.
+    if (!targetHighlightId && targetScrollPercent >= 95 && !isComicPagedMode()) {
+      const pendingImgs = Array.from(bodyEl.querySelectorAll('img')).filter((img) => !img.complete);
+      pendingImgs.forEach((img) => {
+        img.addEventListener(
+          'load',
+          () => {
+            if (renderSeq !== chapterRenderSeq || chapterUserInteracted) return;
+            const prevRestoring = state.isRestoringScroll;
+            state.isRestoringScroll = true;
+            applyChapterScrollTarget();
+            state.isRestoringScroll = prevRestoring;
+          },
+          { once: true }
+        );
+      });
+    }
   }
 
   function closeReaderView() {
+    chapterRenderSeq++;
     stopAutoFlip({ silent: true });
     if (state.readerFullscreen) {
       setReaderFullscreen(false, { silent: true });
@@ -6235,7 +6321,7 @@
     closeJumpPagePopover();
     closeDrawer();
     document.getElementById('library-view').style.display = 'block';
-    window.scrollTo({ top: state.libraryScrollY || 0, behavior: 'instant' });
+    scrollWindowImmediate(state.libraryScrollY || 0);
 
     applyReaderSettingsToDOM();
     renderLibrary();
@@ -6276,8 +6362,19 @@
     const canvasEl = document.getElementById('reader-canvas');
     if (!canvasEl) return;
     const maxScroll = Math.max(0, canvasEl.scrollWidth - canvasEl.clientWidth);
-    const clamped = Math.max(0, Math.min(maxScroll, targetScrolledFromRight));
-    canvasEl.scrollTo({ left: -clamped, behavior });
+    const clamped = Math.max(0, Math.min(maxScroll, Math.round(targetScrolledFromRight)));
+    if (behavior === 'instant' || behavior === 'auto') {
+      const prevBehavior = canvasEl.style.scrollBehavior;
+      canvasEl.style.scrollBehavior = 'auto';
+      canvasEl.scrollLeft = -clamped;
+      canvasEl.style.scrollBehavior = prevBehavior;
+      return;
+    }
+    try {
+      canvasEl.scrollTo({ left: -clamped, behavior });
+    } catch (_) {
+      canvasEl.scrollLeft = -clamped;
+    }
   }
 
   function calculateCurrentScrollPercent() {
@@ -7548,6 +7645,7 @@
     const mode = s.einkMode || 'auto';
     const turnerMode = s.pageTurnerMode || 'page';
 
+    document.documentElement.classList.toggle('eink-mode', active);
     document.body.classList.toggle('eink-mode', active);
 
     const globalBtn = document.getElementById('global-eink-btn');
@@ -8327,7 +8425,7 @@
           state.currentChapter?.prevIndex !== null &&
           state.currentChapter?.prevIndex !== undefined
         ) {
-          loadAndRenderChapter(state.currentChapter.prevIndex, 0);
+          loadAndRenderChapter(state.currentChapter.prevIndex, 100);
         }
       } else if (action === 'fullscreen') {
         toggleReaderFullscreen();
@@ -8492,7 +8590,7 @@
           const goNext = swapped ? !naturalNext : naturalNext;
           if (turnerMode === 'chapter') {
             const targetIdx = goNext ? state.currentChapter?.nextIndex : state.currentChapter?.prevIndex;
-            if (targetIdx !== null && targetIdx !== undefined) loadAndRenderChapter(targetIdx, 0);
+            if (targetIdx !== null && targetIdx !== undefined) loadAndRenderChapter(targetIdx, goNext ? 0 : 100);
           } else {
             triggerTurnerAction(goNext ? 'next' : 'prev');
           }
@@ -8504,7 +8602,7 @@
           const goNext = swapped ? !naturalNext : naturalNext;
           if (turnerMode === 'chapter') {
             const targetIdx = goNext ? state.currentChapter?.nextIndex : state.currentChapter?.prevIndex;
-            if (targetIdx !== null && targetIdx !== undefined) loadAndRenderChapter(targetIdx, 0);
+            if (targetIdx !== null && targetIdx !== undefined) loadAndRenderChapter(targetIdx, goNext ? 0 : 100);
           } else {
             triggerTurnerAction(goNext ? 'next' : 'prev');
           }
@@ -8514,7 +8612,7 @@
         // Horizontal TXT / EPUB / PDF
         if (turnerMode === 'chapter') {
           if (e.key === 'ArrowLeft' && state.currentChapter?.prevIndex !== null) {
-            loadAndRenderChapter(state.currentChapter.prevIndex, 0);
+            loadAndRenderChapter(state.currentChapter.prevIndex, 100);
           } else if (e.key === 'ArrowRight' && state.currentChapter?.nextIndex !== null) {
             loadAndRenderChapter(state.currentChapter.nextIndex, 0);
           }
@@ -8607,6 +8705,8 @@
     };
 
     window.addEventListener('scroll', handleReaderScroll, { passive: true });
+    window.addEventListener('touchstart', () => { chapterUserInteracted = true; }, { passive: true });
+    window.addEventListener('wheel', () => { chapterUserInteracted = true; }, { passive: true });
     const readerCanvasEl = document.getElementById('reader-canvas');
     if (readerCanvasEl) {
       readerCanvasEl.addEventListener('scroll', handleReaderScroll, { passive: true });
@@ -8627,6 +8727,7 @@
 
     // Helper functions for page flipping (scroll within chapter, change chapter at boundary)
     function flipToNextPageOrChapter(options = {}) {
+      chapterUserInteracted = true;
       const overlapRatio = getPageFlipOverlapRatio();
       const scrollBehavior = getScrollBehavior();
 
@@ -8635,8 +8736,10 @@
         const remainingLeft = maxScroll - scrolled;
         if (remainingLeft <= 40) {
           if (state.currentChapter && state.currentChapter.nextIndex !== null) {
-            loadAndRenderChapter(state.currentChapter.nextIndex, 0);
-            showToast(`已翻至下一章：${convertStr(state.currentChapter?.title || '')}`);
+            const targetIdx = state.currentChapter.nextIndex;
+            const targetTitle = getChapterTitleByIndex(targetIdx);
+            loadAndRenderChapter(targetIdx, 0);
+            showToast(`已翻至下一章：${targetTitle}`);
             return true;
           }
           if (!options.silentEnd) showToast('已是全書最後一章');
@@ -8663,14 +8766,16 @@
         );
         if (res.action === 'next-chapter') {
           if (state.currentChapter && state.currentChapter.nextIndex !== null) {
-            loadAndRenderChapter(state.currentChapter.nextIndex, 0);
-            showToast(`已翻至下一話：${convertStr(state.currentChapter?.title || '')}`);
+            const targetIdx = state.currentChapter.nextIndex;
+            const targetTitle = getChapterTitleByIndex(targetIdx);
+            loadAndRenderChapter(targetIdx, 0);
+            showToast(`已翻至下一話：${targetTitle}`);
             return true;
           }
           if (!options.silentEnd) showToast('已是全書最後一話');
           return false;
         }
-        window.scrollTo({ top: res.targetY, behavior: scrollBehavior });
+        safeWindowScrollTo(res.targetY, scrollBehavior);
         return true;
       }
 
@@ -8680,8 +8785,10 @@
       // If already at or very near bottom (within 40px), transition to next chapter
       if (remainingBottom <= 40) {
         if (state.currentChapter && state.currentChapter.nextIndex !== null) {
-          loadAndRenderChapter(state.currentChapter.nextIndex, 0);
-          showToast(`已翻至下一章：${convertStr(state.currentChapter?.title || '')}`);
+          const targetIdx = state.currentChapter.nextIndex;
+          const targetTitle = getChapterTitleByIndex(targetIdx);
+          loadAndRenderChapter(targetIdx, 0);
+          showToast(`已翻至下一章：${targetTitle}`);
           return true;
         }
         if (!options.silentEnd) showToast('已是全書最後一章');
@@ -8690,11 +8797,12 @@
       // Page down by visible reading area (excludes sticky topbar & EInkBro bottom toolbar)
       const step = Math.max(160, Math.floor(visibleHeight * overlapRatio));
       const target = Math.min(maxScroll, scrollY + step);
-      window.scrollTo({ top: target, behavior: scrollBehavior });
+      safeWindowScrollTo(target, scrollBehavior);
       return true;
     }
 
     function flipToPrevPageOrChapter() {
+      chapterUserInteracted = true;
       const overlapRatio = getPageFlipOverlapRatio();
       const scrollBehavior = getScrollBehavior();
 
@@ -8702,8 +8810,10 @@
         const { scrolled, viewportSize } = getVerticalScrollInfo();
         if (scrolled <= 40) {
           if (state.currentChapter && state.currentChapter.prevIndex !== null) {
-            loadAndRenderChapter(state.currentChapter.prevIndex, 100);
-            showToast(`已翻至上一章：${convertStr(state.currentChapter?.title || '')}`);
+            const targetIdx = state.currentChapter.prevIndex;
+            const targetTitle = getChapterTitleByIndex(targetIdx);
+            loadAndRenderChapter(targetIdx, 100);
+            showToast(`已翻至上一章末頁：${targetTitle}`);
           } else {
             showToast('已是第一章起點');
           }
@@ -8729,23 +8839,26 @@
         );
         if (res.action === 'prev-chapter') {
           if (state.currentChapter && state.currentChapter.prevIndex !== null) {
-            loadAndRenderChapter(state.currentChapter.prevIndex, 100);
-            showToast(`已翻至上一話：${convertStr(state.currentChapter?.title || '')}`);
+            const targetIdx = state.currentChapter.prevIndex;
+            const targetTitle = getChapterTitleByIndex(targetIdx);
+            loadAndRenderChapter(targetIdx, 100);
+            showToast(`已翻至上一話末頁：${targetTitle}`);
           } else {
             showToast('已是第一話頂部');
           }
         } else {
-          window.scrollTo({ top: res.targetY, behavior: scrollBehavior });
+          safeWindowScrollTo(res.targetY, scrollBehavior);
         }
         return;
       }
 
-      // If already at or very near top (within 40px), transition to previous chapter
+      // If already at or very near top (within 40px), transition to previous chapter's last page
       if (scrollY <= 40) {
         if (state.currentChapter && state.currentChapter.prevIndex !== null) {
-          // Open previous chapter at 100% (the bottom of previous chapter)
-          loadAndRenderChapter(state.currentChapter.prevIndex, 100);
-          showToast(`已翻至上一章：${convertStr(state.currentChapter?.title || '')}`);
+          const targetIdx = state.currentChapter.prevIndex;
+          const targetTitle = getChapterTitleByIndex(targetIdx);
+          loadAndRenderChapter(targetIdx, 100);
+          showToast(`已翻至上一章末頁：${targetTitle}`);
         } else {
           showToast('已是第一章頂部');
         }
@@ -8753,7 +8866,7 @@
         // Page up by visible reading area
         const step = Math.max(160, Math.floor(visibleHeight * overlapRatio));
         const target = Math.max(0, scrollY - step);
-        window.scrollTo({ top: target, behavior: scrollBehavior });
+        safeWindowScrollTo(target, scrollBehavior);
       }
     }
 

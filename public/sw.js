@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nas-novel-shell-v13';
+const CACHE_NAME = 'nas-novel-shell-v14';
 const SHELL_ASSETS = [
   './',
   './index.html',
