@@ -19,8 +19,10 @@ ENV NOVELS_DIR=/novels
 ENV DATA_DIR=/data
 ENV NODE_OPTIONS="--max-old-space-size=512"
 
-# Create mount points for NAS novels folder and sync data folder
-RUN mkdir -p /novels /data
+# Create mount points for NAS novels folder and sync data folder and drop root privileges
+RUN mkdir -p /novels /data && chown -R node:node /app /novels /data
+
+USER node
 
 EXPOSE 3000
 

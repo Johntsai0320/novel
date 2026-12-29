@@ -10052,7 +10052,26 @@
         }
       } catch (err) {
         if (err.name === 'TypeError' && err.message.includes('fetch')) {
-          resSpan.innerHTML = `❌ 瀏覽器攔截了跨域或自簽憑證連線。<br/>👉 <a href="${targetUrl}" target="_blank" rel="noopener" style="color: var(--accent); text-decoration: underline; font-weight: 600;">請點此在新分頁開啟 ${targetUrl}</a>，點選「進階 → 繼續前往」信任憑證並輸入帳密驗證；若仍受瀏覽器 CORS 限制，建議於 NAS 啟用 Docker 容器。`;
+          resSpan.textContent = '';
+          resSpan.appendChild(document.createTextNode('❌ 瀏覽器攔截了跨域或自簽憑證連線。'));
+          resSpan.appendChild(document.createElement('br'));
+          resSpan.appendChild(document.createTextNode('👉 '));
+          if (/^https?:\/\//i.test(targetUrl)) {
+            const link = document.createElement('a');
+            link.href = targetUrl;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.style.cssText = 'color: var(--accent); text-decoration: underline; font-weight: 600;';
+            link.textContent = `請點此在新分頁開啟 ${targetUrl}`;
+            resSpan.appendChild(link);
+          } else {
+            resSpan.appendChild(document.createTextNode(targetUrl));
+          }
+          resSpan.appendChild(
+            document.createTextNode(
+              '，點選「進階 → 繼續前往」信任憑證並輸入帳密驗證；若仍受瀏覽器 CORS 限制，建議於 NAS 啟用 Docker 容器。'
+            )
+          );
         } else {
           resSpan.textContent = `❌ ${err.message}`;
         }
