@@ -17,6 +17,8 @@ const {
   getZipAsset
 } = require('./parsers');
 const {
+  validateWebdavUrl,
+  getWebdavOrigin,
   listWebdavNovels,
   fetchWebdavFileBuffer,
   saveWebdavSyncJson,
@@ -46,7 +48,44 @@ if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 const SYNC_FILE = path.join(DATA_DIR, 'sync_store.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'nas_config.json');
 
-app.use(cors());
+/**
+ * Strictly resolve a relative path inside baseDir, preventing both `..` traversal
+ * and sibling prefix bypasses (e.g. `/novels-secret` matching `/novels`).
+ */
+function resolveSafeChildPath(baseDir, relPath) {
+  const resolvedBase = path.resolve(baseDir);
+  const raw = String(relPath || '');
+  if (raw.includes('\0')) return null;
+  const cleaned = raw.replace(/^[/\\]+/, '');
+  const resolvedTarget = path.resolve(resolvedBase, cleaned);
+  const relative = path.relative(resolvedBase, resolvedTarget);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    return null;
+  }
+  return resolvedTarget;
+}
+
+// Restrict CORS by default to same-origin; opt in to cross-origin via CORS_ORIGINS
+const rawCorsOrigins = (process.env.CORS_ORIGINS || '').trim();
+const corsOptions =
+  !rawCorsOrigins
+    ? { origin: false }
+    : rawCorsOrigins === '*'
+    ? { origin: true }
+    : {
+        origin: rawCorsOrigins
+          .split(',')
+          .map((o) => o.trim())
+          .filter(Boolean)
+      };
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+app.use(cors(corsOptions));
 
 // Built-in zero-dependency Gzip compression middleware (cuts JSON/JS/CSS transfer size by ~80%)
 const staticGzipCache = new Map();
@@ -85,7 +124,7 @@ app.use((req, res, next) => {
 });
 
 // Pre-compressed static file handler for public/*.js, *.css, *.html, *.json
-const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const PUBLIC_DIR = path.resolve(path.join(__dirname, '..', 'public'));
 const STATIC_MIME_MAP = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -96,8 +135,8 @@ const STATIC_MIME_MAP = {
 app.use((req, res, next) => {
   if (req.method !== 'GET' || req.path.startsWith('/api/')) return next();
   const rel = req.path === '/' ? 'index.html' : req.path.replace(/^\/+/, '');
-  const fullPath = path.join(PUBLIC_DIR, rel);
-  if (!fullPath.startsWith(PUBLIC_DIR)) return next();
+  const fullPath = resolveSafeChildPath(PUBLIC_DIR, rel);
+  if (!fullPath) return next();
   const ext = path.extname(fullPath).toLowerCase();
   const mime = STATIC_MIME_MAP[ext];
   if (!mime) return next();
@@ -472,9 +511,8 @@ async function getParsedBook(bookId, customWebdavHeader = null) {
   let webdavCfg = null;
 
   if (source === 'local') {
-    const safeRel = path.normalize(relativePath).replace(/^(\.\.(\/|\\|$))+/, '');
-    fullPath = path.join(NOVELS_DIR, safeRel);
-    if (!fullPath.startsWith(NOVELS_DIR)) {
+    fullPath = resolveSafeChildPath(NOVELS_DIR, relativePath);
+    if (!fullPath) {
       throw new Error('找不到指定的小說檔案');
     }
     let stat;
@@ -559,17 +597,116 @@ async function getParsedBook(bookId, customWebdavHeader = null) {
 }
 
 /**
- * Helper to extract optional runtime WebDAV config passed from frontend headers
+ * Helper to extract optional runtime WebDAV config passed from frontend headers.
+ * Prevents unauthenticated/cross-origin SSRF by rejecting arbitrary external origins
+ * unless ALLOW_HEADER_WEBDAV_OVERRIDE=true or the target origin matches configured WebDAV.
  */
 function getRequestWebdavConfig(req) {
   const headerVal = req.headers['x-webdav-config'];
   if (!headerVal) return null;
   try {
-    return JSON.parse(Buffer.from(headerVal, 'base64').toString('utf8'));
+    const parsed = JSON.parse(Buffer.from(String(headerVal), 'base64').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    const candidateUrl = String(parsed.url || parsed.webdavUrl || '').trim();
+    if (!candidateUrl) return null;
+
+    const candidateOrigin = getWebdavOrigin(candidateUrl);
+    if (!candidateOrigin) return null;
+
+    const allowArbitraryOverride = process.env.ALLOW_HEADER_WEBDAV_OVERRIDE === 'true';
+    if (!allowArbitraryOverride) {
+      const serverCfg = loadNasConfig();
+      const serverOrigin = getWebdavOrigin(serverCfg.webdavUrl);
+      if (!serverOrigin || candidateOrigin !== serverOrigin) {
+        return null;
+      }
+    }
+    return parsed;
   } catch (_) {
     return null;
   }
 }
+
+// ============================================================================
+// ACCESS_PIN AUTHENTICATION MIDDLEWARE (constant-time comparison + rate limit)
+// ============================================================================
+const PIN_RATE_WINDOW_MS = 10 * 60 * 1000;
+const PIN_MAX_FAILURES = 20;
+const pinFailureBuckets = new Map();
+
+function verifyAccessPin(provided, expected) {
+  if (!expected) return true;
+  if (!provided || typeof provided !== 'string') return false;
+  const a = Buffer.from(provided.trim(), 'utf8');
+  const b = Buffer.from(String(expected).trim(), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getClientIp(req) {
+  return req.socket?.remoteAddress || req.ip || 'unknown';
+}
+
+function isPinRateLimited(ip) {
+  const now = Date.now();
+  const bucket = pinFailureBuckets.get(ip);
+  if (!bucket || now - bucket.windowStart > PIN_RATE_WINDOW_MS) {
+    return false;
+  }
+  return bucket.count >= PIN_MAX_FAILURES;
+}
+
+function recordPinFailure(ip) {
+  const now = Date.now();
+  const bucket = pinFailureBuckets.get(ip);
+  if (!bucket || now - bucket.windowStart > PIN_RATE_WINDOW_MS) {
+    pinFailureBuckets.set(ip, { count: 1, windowStart: now });
+  } else {
+    bucket.count += 1;
+  }
+}
+
+function clearPinFailures(ip) {
+  pinFailureBuckets.delete(ip);
+}
+
+app.use('/api', (req, res, next) => {
+  if (req.path === '/health' || req.method === 'OPTIONS') {
+    return next();
+  }
+  const cfg = loadNasConfig();
+  const expectedPin = String(cfg.accessPin || '').trim();
+  if (!expectedPin) {
+    return next();
+  }
+
+  const clientIp = getClientIp(req);
+  if (isPinRateLimited(clientIp)) {
+    return res.status(429).json({
+      ok: false,
+      error: 'PIN 驗證失敗次數過多，請 10 分鐘後再試'
+    });
+  }
+
+  const authHeader = String(req.headers.authorization || '');
+  const bearerPin = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const providedPin = String(
+    req.headers['x-access-pin'] || bearerPin || req.query.pin || ''
+  );
+
+  if (!verifyAccessPin(providedPin, expectedPin)) {
+    recordPinFailure(clientIp);
+    return res.status(401).json({
+      ok: false,
+      error: '未通過存取驗證，請提供正確的 ACCESS_PIN'
+    });
+  }
+
+  clearPinFailures(clientIp);
+  return next();
+});
 
 // ============================================================================
 // API ROUTES
@@ -1076,13 +1213,13 @@ app.get('/api/books/:id/raw', async (req, res) => {
       : 'inline';
 
     if (source === 'local') {
-      const safeRel = path.normalize(relativePath).replace(/^(\.\.(\/|\\|$))+/, '');
-      const fullPath = path.join(NOVELS_DIR, safeRel);
-      if (!fullPath.startsWith(NOVELS_DIR) || !fs.existsSync(fullPath)) {
+      const fullPath = resolveSafeChildPath(NOVELS_DIR, relativePath);
+      if (!fullPath || !fs.existsSync(fullPath)) {
         return res.status(404).end();
       }
       res.setHeader('Content-Type', contentType);
       res.setHeader('Content-Disposition', disposition);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       return res.sendFile(fullPath);
     }
 
@@ -1104,6 +1241,7 @@ app.get('/api/books/:id/raw', async (req, res) => {
 
     res.setHeader('Content-Type', contentType);
     res.setHeader('Content-Disposition', disposition);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(buffer);
   } catch (_) {
     res.status(404).end();
@@ -1146,9 +1284,8 @@ app.get('/api/books/:id/asset/*assetPath', async (req, res) => {
       // Fallback: if rawBufferCache evicted buffer, re-read directly
       const { source, relativePath } = decodeBookId(id);
       if (source === 'local') {
-        const safeRel = path.normalize(relativePath).replace(/^(\.\.(\/|\\|$))+/, '');
-        const fullPath = path.join(NOVELS_DIR, safeRel);
-        if (fullPath.startsWith(NOVELS_DIR) && fs.existsSync(fullPath)) {
+        const fullPath = resolveSafeChildPath(NOVELS_DIR, relativePath);
+        if (fullPath && fs.existsSync(fullPath)) {
           buffer = fs.readFileSync(fullPath);
         }
       }
@@ -1164,8 +1301,13 @@ app.get('/api/books/:id/asset/*assetPath', async (req, res) => {
       return res.status(404).end();
     }
 
-    res.setHeader('Content-Type', asset.contentType);
+    const contentType = String(asset.contentType || 'application/octet-stream');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=86400');
+    if (/(?:svg|html|xml)/i.test(contentType)) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    }
     res.send(asset.data);
   } catch (_) {
     res.status(404).end();
@@ -1187,11 +1329,8 @@ app.post('/api/books/upload', (req, res) => {
       return res.status(400).json({ ok: false, error: '僅支援 .txt, .epub, .pdf, .mobi, .azw3, .cbz 格式' });
     }
 
-    const safeFolder = folder
-      ? path.normalize(folder).replace(/^(\.\.(\/|\\|$))+/, '').replace(/^\/+/, '')
-      : '';
-    const targetDir = safeFolder ? path.join(NOVELS_DIR, safeFolder) : NOVELS_DIR;
-    if (!targetDir.startsWith(NOVELS_DIR)) {
+    const targetDir = folder ? resolveSafeChildPath(NOVELS_DIR, folder) : NOVELS_DIR;
+    if (!targetDir) {
       return res.status(400).json({ ok: false, error: '不合法的資料夾路徑' });
     }
 
@@ -1407,14 +1546,32 @@ app.post('/api/config', async (req, res) => {
     } = req.body;
 
     const current = loadNasConfig();
+    const nextUrl = webdavUrl !== undefined ? String(webdavUrl).trim() : current.webdavUrl;
+    if (nextUrl) {
+      try {
+        validateWebdavUrl(nextUrl);
+      } catch (valErr) {
+        return res.status(400).json({ ok: false, error: valErr.message });
+      }
+    }
+
+    const currentOrigin = getWebdavOrigin(current.webdavUrl);
+    const nextOrigin = getWebdavOrigin(nextUrl);
+    const originChanged = Boolean(nextOrigin && currentOrigin && nextOrigin !== currentOrigin);
+
+    const hasNewPassword = webdavPassword !== undefined && webdavPassword !== '********';
+    if (originChanged && !hasNewPassword && current.webdavPassword) {
+      return res.status(400).json({
+        ok: false,
+        error: '變更 WebDAV 伺服器位址時，基於安全原則不可沿用舊密碼，請重新輸入密碼'
+      });
+    }
+
     const updated = saveNasConfig({
-      webdavUrl: webdavUrl !== undefined ? webdavUrl.trim() : current.webdavUrl,
-      webdavUsername: webdavUsername !== undefined ? webdavUsername.trim() : current.webdavUsername,
-      webdavPassword:
-        webdavPassword !== undefined && webdavPassword !== '********'
-          ? webdavPassword
-          : current.webdavPassword,
-      webdavBasePath: webdavBasePath !== undefined ? webdavBasePath.trim() || '/' : current.webdavBasePath,
+      webdavUrl: nextUrl,
+      webdavUsername: webdavUsername !== undefined ? String(webdavUsername).trim() : current.webdavUsername,
+      webdavPassword: hasNewPassword ? String(webdavPassword) : originChanged ? '' : current.webdavPassword,
+      webdavBasePath: webdavBasePath !== undefined ? String(webdavBasePath).trim() || '/' : current.webdavBasePath,
       enableWebdav: enableWebdav !== undefined ? Boolean(enableWebdav) : current.enableWebdav
     });
 
@@ -1445,19 +1602,40 @@ app.post('/api/config', async (req, res) => {
 app.post('/api/webdav/test', async (req, res) => {
   try {
     const current = loadNasConfig();
-    const testCfg = {
-      url: (req.body.webdavUrl || current.webdavUrl || '').trim(),
-      username: (req.body.webdavUsername ?? current.webdavUsername ?? '').trim(),
-      password:
-        req.body.webdavPassword && req.body.webdavPassword !== '********'
-          ? req.body.webdavPassword
-          : current.webdavPassword,
-      basePath: (req.body.webdavBasePath || current.webdavBasePath || '/').trim()
-    };
-
-    if (!testCfg.url) {
+    const targetUrl = String(req.body.webdavUrl || current.webdavUrl || '').trim();
+    if (!targetUrl) {
       return res.status(400).json({ ok: false, error: '請輸入 WebDAV 伺服器網址' });
     }
+
+    validateWebdavUrl(targetUrl);
+
+    const currentOrigin = getWebdavOrigin(current.webdavUrl);
+    const targetOrigin = getWebdavOrigin(targetUrl);
+    const sameOriginAsSaved = Boolean(currentOrigin && targetOrigin && currentOrigin === targetOrigin);
+    const providedPassword =
+      req.body.webdavPassword && req.body.webdavPassword !== '********'
+        ? String(req.body.webdavPassword)
+        : '';
+
+    // Never forward stored WebDAV credentials to a different host/origin (prevents SSRF credential theft)
+    if (!sameOriginAsSaved && !providedPassword && req.body.webdavPassword === '********') {
+      return res.status(400).json({
+        ok: false,
+        error: '基於安全原則，測試不同主機時不可沿用已儲存的 WebDAV 密碼，請重新輸入密碼'
+      });
+    }
+
+    const testCfg = {
+      url: targetUrl,
+      username:
+        req.body.webdavUsername !== undefined
+          ? String(req.body.webdavUsername).trim()
+          : sameOriginAsSaved
+          ? String(current.webdavUsername || '').trim()
+          : '',
+      password: providedPassword || (sameOriginAsSaved ? String(current.webdavPassword || '') : ''),
+      basePath: String(req.body.webdavBasePath || current.webdavBasePath || '/').trim()
+    };
 
     const files = await listWebdavNovels(testCfg, '/', 0, 1);
     res.json({
@@ -1481,49 +1659,58 @@ app.use((err, req, res, next) => {
   });
 });
 
-const server = app.listen(PORT, '0.0.0.0', () => {
-  console.log(`====================================================`);
-  console.log(`📚 雲端書閣 NAS 小說閱讀平台已啟動`);
-  console.log(`🌐 存取網址: http://localhost:${PORT}`);
-  console.log(`📂 本機 NAS 掛載書庫路徑: ${NOVELS_DIR}`);
-  console.log(`💾 閱讀紀錄同步儲存路徑: ${DATA_DIR}`);
-  console.log(`====================================================`);
-  loadDiskIndexCache();
-  refreshNovelsIndexInBackground().catch(() => {});
-});
-
-server.on('error', (err) => {
-  console.error('[Server Error]', err);
-  if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
-    process.exit(1);
-  }
-});
-
-// Prevent transient client socket drops, bad files, or WebDAV timeouts from crashing container
-process.on('uncaughtException', (err) => {
-  console.error(`[UncaughtException ${new Date().toISOString()}]`, err && err.stack ? err.stack : err);
-});
-
-process.on('unhandledRejection', (reason) => {
-  console.error(`[UnhandledRejection ${new Date().toISOString()}]`, reason && reason.stack ? reason.stack : reason);
-});
-
-// Graceful shutdown for Synology Container Manager / Docker stop & restart -> exits with code 0
-let shuttingDown = false;
-function gracefulShutdown(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log(`[Shutdown] Received ${signal}, flushing sync data and closing server cleanly...`);
-  flushSyncStoreSync();
-  const forceTimer = setTimeout(() => {
-    process.exit(0);
-  }, 3000);
-  forceTimer.unref();
-  server.close(() => {
-    clearTimeout(forceTimer);
-    process.exit(0);
+if (require.main === module) {
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`====================================================`);
+    console.log(`📚 雲端書閣 NAS 小說閱讀平台已啟動`);
+    console.log(`🌐 存取網址: http://localhost:${PORT}`);
+    console.log(`📂 本機 NAS 掛載書庫路徑: ${NOVELS_DIR}`);
+    console.log(`💾 閱讀紀錄同步儲存路徑: ${DATA_DIR}`);
+    console.log(`====================================================`);
+    loadDiskIndexCache();
+    refreshNovelsIndexInBackground().catch(() => {});
   });
+
+  server.on('error', (err) => {
+    console.error('[Server Error]', err);
+    if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+      process.exit(1);
+    }
+  });
+
+  // Prevent transient client socket drops, bad files, or WebDAV timeouts from crashing container
+  process.on('uncaughtException', (err) => {
+    console.error(`[UncaughtException ${new Date().toISOString()}]`, err && err.stack ? err.stack : err);
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    console.error(`[UnhandledRejection ${new Date().toISOString()}]`, reason && reason.stack ? reason.stack : reason);
+  });
+
+  // Graceful shutdown for Synology Container Manager / Docker stop & restart -> exits with code 0
+  let shuttingDown = false;
+  function gracefulShutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Shutdown] Received ${signal}, flushing sync data and closing server cleanly...`);
+    flushSyncStoreSync();
+    const forceTimer = setTimeout(() => {
+      process.exit(0);
+    }, 3000);
+    forceTimer.unref();
+    server.close(() => {
+      clearTimeout(forceTimer);
+      process.exit(0);
+    });
+  }
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+module.exports = {
+  app,
+  resolveSafeChildPath,
+  verifyAccessPin,
+  getRequestWebdavConfig
+};

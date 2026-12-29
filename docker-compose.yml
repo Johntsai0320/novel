@@ -8,12 +8,20 @@ services:
     stop_grace_period: 10s
     ports:
       - "3000:3000"
+    security_opt:
+      - no-new-privileges:true
     environment:
       - PORT=3000
       - NOVELS_DIR=/novels
       - DATA_DIR=/data
-      - NODE_TLS_REJECT_UNAUTHORIZED=0
       - NODE_OPTIONS=--max-old-space-size=512
+      # 安全建議：若對外開放或透過反向代理存取，請設定 ACCESS_PIN 保護所有 API
+      # - ACCESS_PIN=your_strong_pin
+      # 選填：僅在需要跨網域存取（如 GitHub Pages）時設定允許的 Origin，以逗號分隔
+      # - CORS_ORIGINS=https://johntsai0320.github.io
+      # 自簽憑證建議改以 NODE_EXTRA_CA_CERTS 掛載 CA；僅於純內網測試才設 WEBDAV_ALLOW_INSECURE_TLS=1
+      # - NODE_EXTRA_CA_CERTS=/data/nas-ca.crt
+      # - WEBDAV_ALLOW_INSECURE_TLS=1
       # 選填：亦可透過環境變數直接連接 WebDAV
       # - WEBDAV_URL=https://nas.example.com:5006
       # - WEBDAV_USERNAME=your_username

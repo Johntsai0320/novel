@@ -1,9 +1,94 @@
 const path = require('path');
+const net = require('net');
 const cheerio = require('cheerio');
 
-// Allow connecting to private NAS / Tailscale HTTPS endpoints with self-signed certificates
-if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === undefined) {
+// Only disable TLS certificate verification when explicitly opted in via WEBDAV_ALLOW_INSECURE_TLS=1.
+// Prefer mounting a custom CA certificate via NODE_EXTRA_CA_CERTS for self-signed NAS certificates.
+if (
+  process.env.WEBDAV_ALLOW_INSECURE_TLS === '1' &&
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED === undefined
+) {
   process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+}
+
+const BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  'metadata.google.internal',
+  'metadata.goog',
+  'fd00:ec2::254'
+]);
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0']);
+
+function normalizeHostname(rawHost) {
+  return String(rawHost || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+}
+
+function isLoopbackIp(host) {
+  if (LOOPBACK_HOSTS.has(host) || host.endsWith('.localhost')) return true;
+  if (net.isIPv4(host)) {
+    return host.startsWith('127.') || host === '0.0.0.0';
+  }
+  if (net.isIPv6(host)) {
+    const clean = host.replace(/^::ffff:/, '');
+    return clean === '::1' || clean === '::' || clean.startsWith('127.') || clean === '0.0.0.0';
+  }
+  return false;
+}
+
+function isCloudMetadataIp(host) {
+  if (BLOCKED_METADATA_HOSTS.has(host)) return true;
+  const clean = host.replace(/^::ffff:/, '');
+  if (net.isIPv4(clean) && clean.startsWith('169.254.')) return true;
+  return false;
+}
+
+/**
+ * Validate WebDAV target URL against protocol abuse, embedded credentials,
+ * cloud metadata SSRF, and loopback access (unless explicitly opted in).
+ */
+function validateWebdavUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    throw new Error('請輸入有效的 WebDAV 伺服器網址');
+  }
+  let parsed;
+  try {
+    const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+    parsed = new URL(withScheme);
+  } catch (_) {
+    throw new Error('WebDAV 伺服器網址格式不正確');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('WebDAV 僅支援 http:// 或 https:// 協定');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('請勿在 WebDAV 網址中內嵌帳號或密碼，請改用專用欄位');
+  }
+  const host = normalizeHostname(parsed.hostname);
+  if (!host) {
+    throw new Error('WebDAV 伺服器主機名稱不可為空');
+  }
+  if (isCloudMetadataIp(host)) {
+    throw new Error('基於安全政策，禁止連線至雲端中繼資料或 Link-Local 位址');
+  }
+  const allowLoopback = process.env.WEBDAV_ALLOW_LOOPBACK === '1';
+  if (!allowLoopback && isLoopbackIp(host)) {
+    throw new Error('基於安全政策，禁止連線至本機 Loopback 位址（如需啟用請設定 WEBDAV_ALLOW_LOOPBACK=1）');
+  }
+  return parsed;
+}
+
+function getWebdavOrigin(rawUrl) {
+  if (!rawUrl || !String(rawUrl).trim()) return '';
+  try {
+    return validateWebdavUrl(rawUrl).origin.toLowerCase();
+  } catch (_) {
+    return '';
+  }
 }
 
 function safeDecodeURIComponent(str) {
@@ -19,7 +104,7 @@ function safeDecodeURIComponent(str) {
  * Intelligently handles cases where the user includes part of the path in baseUrl.
  */
 function buildWebdavUrl(baseUrl, remotePath = '/', isDirectory = false) {
-  const parsedUrl = new URL(baseUrl.startsWith('http') ? baseUrl : `https://${baseUrl}`);
+  const parsedUrl = validateWebdavUrl(baseUrl);
   const origin = parsedUrl.origin;
   const urlPath = safeDecodeURIComponent(parsedUrl.pathname || '/').replace(/\/+$/, '');
 
@@ -213,6 +298,8 @@ async function loadWebdavSyncJson(config) {
 }
 
 module.exports = {
+  validateWebdavUrl,
+  getWebdavOrigin,
   listWebdavNovels,
   fetchWebdavFileBuffer,
   saveWebdavSyncJson,
