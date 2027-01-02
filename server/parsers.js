@@ -1,3 +1,4 @@
+const { isUtf8 } = require('buffer');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -14,10 +15,28 @@ try {
   pdfParse = null;
 }
 
-// Initialize OpenCC converters
-const converterS2TWP = OpenCC.Converter({ from: 'cn', to: 'twp' });
-const converterS2T = OpenCC.Converter({ from: 'cn', to: 'tw' });
-const converterT2S = OpenCC.Converter({ from: 'tw', to: 'cn' });
+// Lazy-initialized OpenCC converters (avoids allocating unused dictionaries at startup)
+const openccConverters = Object.create(null);
+
+function getConverter(mode = 's2twp') {
+  if (!mode || mode === 'none') return null;
+  const key = mode === 's2t' ? 's2t' : mode === 't2s' ? 't2s' : 's2twp';
+  if (openccConverters[key] !== undefined) {
+    return openccConverters[key];
+  }
+  try {
+    const opts =
+      key === 's2t'
+        ? { from: 'cn', to: 'tw' }
+        : key === 't2s'
+        ? { from: 'tw', to: 'cn' }
+        : { from: 'cn', to: 'twp' };
+    openccConverters[key] = OpenCC.Converter(opts);
+  } catch (_) {
+    openccConverters[key] = null;
+  }
+  return openccConverters[key];
+}
 
 /**
  * Convert text according to mode:
@@ -29,9 +48,8 @@ const converterT2S = OpenCC.Converter({ from: 'tw', to: 'cn' });
 function convertText(text, mode = 's2twp') {
   if (!text || typeof text !== 'string') return '';
   if (mode === 'none') return text;
-  if (mode === 's2t') return converterS2T(text);
-  if (mode === 't2s') return converterT2S(text);
-  return converterS2TWP(text);
+  const converter = getConverter(mode);
+  return converter ? converter(text) : text;
 }
 
 /**
@@ -152,13 +170,7 @@ function compileBooleanQuery(rawQuery) {
     return () => true;
   }
 
-  // Insert implicit AND between adjacent terms / parentheses:
-  // e.g., TERM TERM -> TERM AND TERM
-  //       TERM LPAREN -> TERM AND LPAREN
-  //       RPAREN TERM -> RPAREN AND TERM
-  //       RPAREN LPAREN -> RPAREN AND LPAREN
-  //       TERM NOT -> TERM AND NOT
-  //       RPAREN NOT -> RPAREN AND NOT
+  // Insert implicit AND between adjacent terms / parentheses
   const expanded = [];
   for (let idx = 0; idx < tokens.length; idx++) {
     const curr = tokens[idx];
@@ -177,12 +189,13 @@ function compileBooleanQuery(rawQuery) {
   // Pre-build term matcher that checks original, Simplified (t2s), and Traditional (s2twp, s2t) variants
   function createTermPredicate(rawTerm) {
     const base = rawTerm.toLowerCase();
-    const variantsSet = new Set([
-      base,
-      converterS2TWP(base).toLowerCase(),
-      converterS2T(base).toLowerCase(),
-      converterT2S(base).toLowerCase()
-    ]);
+    const variantsSet = new Set([base]);
+    const cS2TWP = getConverter('s2twp');
+    const cS2T = getConverter('s2t');
+    const cT2S = getConverter('t2s');
+    if (cS2TWP) variantsSet.add(cS2TWP(base).toLowerCase());
+    if (cS2T) variantsSet.add(cS2T(base).toLowerCase());
+    if (cT2S) variantsSet.add(cT2S(base).toLowerCase());
     const variants = Array.from(variantsSet).filter(Boolean);
     return (haystackLower) => {
       for (let v = 0; v < variants.length; v++) {
@@ -192,20 +205,13 @@ function compileBooleanQuery(rawQuery) {
     };
   }
 
-  // Recursive descent parser:
-  // In search queries (like "火影|海賊 系統 -後宮"), users expect OR ('|') between terms
-  // to bind tighter than space/'&' (AND), i.e. "(火影 OR 海賊) AND 系統 AND NOT 後宮".
-  // Grammar:
-  // Expr     -> OrExpr ( 'AND' OrExpr )*
-  // OrExpr   -> NotExpr ( 'OR' NotExpr )*
-  // NotExpr  -> 'NOT' NotExpr | Primary
-  // Primary  -> '(' Expr ')' | TERM
+  // Recursive descent parser
   let pos = 0;
 
   function parseExpr() {
     let left = parseOrExpr();
     while (pos < expanded.length && expanded[pos].type === 'AND') {
-      pos++; // consume AND
+      pos++;
       const right = parseOrExpr();
       const prevLeft = left;
       left = (h) => prevLeft(h) && right(h);
@@ -216,7 +222,7 @@ function compileBooleanQuery(rawQuery) {
   function parseOrExpr() {
     let left = parseNotExpr();
     while (pos < expanded.length && expanded[pos].type === 'OR') {
-      pos++; // consume OR
+      pos++;
       const right = parseNotExpr();
       const prevLeft = left;
       left = (h) => prevLeft(h) || right(h);
@@ -226,7 +232,7 @@ function compileBooleanQuery(rawQuery) {
 
   function parseNotExpr() {
     if (pos < expanded.length && expanded[pos].type === 'NOT') {
-      pos++; // consume NOT
+      pos++;
       const operand = parseNotExpr();
       return (h) => !operand(h);
     }
@@ -239,10 +245,10 @@ function compileBooleanQuery(rawQuery) {
     }
     const tok = expanded[pos];
     if (tok.type === 'LPAREN') {
-      pos++; // consume '('
+      pos++;
       const inner = parseExpr();
       if (pos < expanded.length && expanded[pos].type === 'RPAREN') {
-        pos++; // consume ')'
+        pos++;
       }
       return inner;
     }
@@ -250,16 +256,13 @@ function compileBooleanQuery(rawQuery) {
       pos++;
       return createTermPredicate(tok.value);
     }
-    // Unexpected operator token: skip gracefully
     pos++;
     return parsePrimary();
   }
 
   try {
-    const rootPredicate = parseExpr();
-    return rootPredicate;
+    return parseExpr();
   } catch (_) {
-    // Fallback to simple AND split if malformed
     const fallbackPreds = rawQuery
       .trim()
       .split(/\s+/)
@@ -269,16 +272,26 @@ function compileBooleanQuery(rawQuery) {
   }
 }
 
+function decodeUtf8Native(buffer) {
+  const start =
+    buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf ? 3 : 0;
+  return start > 0 ? buffer.subarray(start).toString('utf8') : buffer.toString('utf8');
+}
+
 /**
  * Detect buffer encoding and decode to UTF-8 string.
- * Supports UTF-8, GB18030/GBK/GB2312, Big5, UTF-16LE/BE.
+ * Fast-paths valid UTF-8 using native Buffer.isUtf8 before invoking chardet.
  */
 function decodeBuffer(buffer) {
   if (!buffer || buffer.length === 0) {
     return { text: '', encoding: 'UTF-8' };
   }
-  // Sample first 64KB for fast encoding detection
+  const checkUtf8 = typeof isUtf8 === 'function' ? isUtf8 : typeof Buffer.isUtf8 === 'function' ? Buffer.isUtf8 : null;
+  if (checkUtf8 && checkUtf8(buffer)) {
+    return { text: decodeUtf8Native(buffer), encoding: 'UTF8' };
+  }
   const sample = buffer.subarray(0, Math.min(buffer.length, 65536));
+
   let detected = (chardet.detect(sample) || 'UTF-8').toUpperCase();
 
   let encoding = 'utf8';
@@ -295,106 +308,216 @@ function decodeBuffer(buffer) {
     encoding = 'gb18030';
   }
 
+  if (encoding === 'utf8') {
+    return { text: decodeUtf8Native(buffer), encoding: 'UTF8' };
+  }
+
   try {
     const text = iconv.decode(buffer, encoding);
     return { text, encoding: encoding.toUpperCase() };
   } catch (err) {
-    return { text: buffer.toString('utf8'), encoding: 'UTF-8' };
+    return { text: decodeUtf8Native(buffer), encoding: 'UTF-8' };
   }
 }
 
+const TXT_CHAPTER_REGEX = /^\s*(?:正文\s*)?(?:第[零一二三四五六七八九十百千萬萬0-9０-９]+[章回節卷集部篇]|楔子|序章|序言|引子|前言|プロローグ|尾聲|後記|番外(?:\s*[零一二三四五六七八九十0-9]+)?|Chapter\s+\d+|卷[零一二三四五六七八九十0-9]+)(?:[\s　：:、.—\-].*)?$/i;
+const TXT_AUTHOR_REGEX = /^(?:作者|Author|撰寫|著)\s*[：:]\s*(.+)$/i;
+
+function isWsCode(code) {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 12 ||
+    code === 11 ||
+    code === 0x3000 ||
+    code === 0xa0 ||
+    code === 0xfeff
+  );
+}
+
+function trimRange(str, start, end) {
+  let s = start;
+  let e = end;
+  while (s < e) {
+    const c = str.charCodeAt(s);
+    if (isWsCode(c) || (c >= 0x2000 && /\s/.test(str[s]))) s++;
+    else break;
+  }
+  while (e > s) {
+    const c = str.charCodeAt(e - 1);
+    if (isWsCode(c) || (c >= 0x2000 && /\s/.test(str[e - 1]))) e--;
+    else break;
+  }
+  return [s, e];
+}
+
+function countNonWsInRange(str, start, end) {
+  let count = 0;
+  for (let i = start; i < end; i++) {
+    const c = str.charCodeAt(i);
+    if (isWsCode(c)) continue;
+    if (c >= 0x2000 && /\s/.test(str[i])) continue;
+    count++;
+  }
+  return count;
+}
+
+function createLazyTxtChapter(index, title, sourceText, start, end, wordCount, isSplitPart = false) {
+  let cachedContent = null;
+  const ch = {
+    index,
+    title,
+    wordCount
+  };
+  Object.defineProperty(ch, 'content', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (cachedContent === null) {
+        const raw = sourceText.slice(start, end);
+        if (isSplitPart) {
+          cachedContent = raw.split(/\n+/).join('\n\n');
+        } else {
+          cachedContent = raw;
+        }
+      }
+      return cachedContent;
+    },
+    set(val) {
+      cachedContent = val;
+    }
+  });
+  return ch;
+}
+
 /**
- * Parse a .txt novel buffer into metadata and chapters.
- * Automatically identifies standard Chinese and English chapter headings,
- * and splits oversized unchaptered texts into readable segments.
+ * Parse an already-decoded TXT string into metadata and lazily sliced chapters.
  */
-function parseTxtBuffer(buffer, filename = '未命名小說.txt') {
-  const { text: rawText, encoding } = decodeBuffer(buffer);
-  const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const lines = normalized.split('\n');
+function parseTxtText(rawText, filename = '未命名小說.txt', encoding = 'UTF8') {
+  const normalized =
+    rawText && rawText.indexOf('\r') !== -1
+      ? rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+      : String(rawText || '');
 
   const rawTitle = path.basename(filename, path.extname(filename));
   let author = '佚名';
-
-  // Extract author if present in first 25 lines
-  for (let i = 0; i < Math.min(lines.length, 25); i++) {
-    const line = lines[i].trim();
-    const authorMatch = line.match(/^(?:作者|Author|撰寫|著)\s*[：:]\s*(.+)$/i);
-    if (authorMatch && authorMatch[1].trim().length <= 30) {
-      author = authorMatch[1].trim();
-      break;
-    }
-  }
-
-  // Regex for chapter headers
-  const chapterRegex = /^\s*(?:正文\s*)?(?:第[零一二三四五六七八九十百千萬萬0-9０-９]+[章回節卷集部篇]|楔子|序章|序言|引子|前言|プロローグ|尾聲|後記|番外(?:\s*[零一二三四五六七八九十0-9]+)?|Chapter\s+\d+|卷[零一二三四五六七八九十0-9]+)(?:[\s　：:、.—\-].*)?$/i;
+  const len = normalized.length;
 
   const chapters = [];
   let currentTitle = '序幕 / 前言';
-  let currentLines = [];
+  let currentStart = 0;
+  let hasContentLines = false;
+  let lineNum = 0;
+  let pos = 0;
 
-  const flushChapter = (title, contentLines) => {
-    const joined = contentLines.join('\n').trim();
-    if (!joined && chapters.length === 0) return;
+  const MAX_CHARS = 18000;
 
-    // If a single chapter is extremely long (> 25000 chars), split into sub-parts for smooth mobile reading
-    const MAX_CHARS = 18000;
-    if (joined.length > MAX_CHARS * 1.4) {
-      const paragraphs = joined.split(/\n+/);
-      let chunk = [];
-      let chunkLen = 0;
+  const flushRange = (title, rawStart, rawEnd) => {
+    const [tStart, tEnd] = trimRange(normalized, rawStart, rawEnd);
+    if (tStart >= tEnd && chapters.length === 0) return;
+
+    const spanLen = tEnd - tStart;
+    if (spanLen > MAX_CHARS * 1.4) {
       let partNum = 1;
-      for (const p of paragraphs) {
-        chunk.push(p);
-        chunkLen += p.length;
-        if (chunkLen >= MAX_CHARS) {
-          const partText = chunk.join('\n\n');
-          chapters.push({
-            index: chapters.length,
-            title: partNum === 1 ? title : `${title}（${partNum}）`,
-            content: partText,
-            wordCount: partText.replace(/\s+/g, '').length
-          });
-          chunk = [];
-          chunkLen = 0;
-          partNum++;
+      let chunkStart = tStart;
+      let chunkLen = 0;
+      let pPos = tStart;
+      let chunkWordCount = 0;
+      let hasPara = false;
+
+      while (pPos < tEnd) {
+        let nl = normalized.indexOf('\n', pPos);
+        if (nl === -1 || nl > tEnd) nl = tEnd;
+        const pLen = nl - pPos;
+        if (pLen > 0) {
+          hasPara = true;
+          chunkLen += pLen;
+          chunkWordCount += countNonWsInRange(normalized, pPos, nl);
+          if (chunkLen >= MAX_CHARS) {
+            const partTitle = partNum === 1 ? title : `${title}（${partNum}）`;
+            chapters.push(
+              createLazyTxtChapter(
+                chapters.length,
+                partTitle,
+                normalized,
+                chunkStart,
+                nl,
+                chunkWordCount,
+                true
+              )
+            );
+            chunkStart = nl + 1;
+            chunkLen = 0;
+            chunkWordCount = 0;
+            hasPara = false;
+            partNum++;
+          }
         }
+        pPos = nl + 1;
       }
-      if (chunk.length > 0) {
-        const partText = chunk.join('\n\n');
-        chapters.push({
-          index: chapters.length,
-          title: partNum === 1 ? title : `${title}（${partNum}）`,
-          content: partText,
-          wordCount: partText.replace(/\s+/g, '').length
-        });
+      if (hasPara && chunkStart < tEnd) {
+        const partTitle = partNum === 1 ? title : `${title}（${partNum}）`;
+        chapters.push(
+          createLazyTxtChapter(
+            chapters.length,
+            partTitle,
+            normalized,
+            chunkStart,
+            tEnd,
+            chunkWordCount,
+            true
+          )
+        );
       }
     } else {
-      chapters.push({
-        index: chapters.length,
-        title,
-        content: joined,
-        wordCount: joined.replace(/\s+/g, '').length
-      });
+      const wc = countNonWsInRange(normalized, tStart, tEnd);
+      chapters.push(
+        createLazyTxtChapter(chapters.length, title, normalized, tStart, tEnd, wc, false)
+      );
     }
   };
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (trimmed.length > 0 && trimmed.length <= 65 && chapterRegex.test(trimmed)) {
-      if (currentLines.length > 0) {
-        flushChapter(currentTitle, currentLines);
-        currentLines = [];
+  while (pos <= len) {
+    let nl = normalized.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const [ltStart, ltEnd] = trimRange(normalized, pos, lineEnd);
+    const trimmedLen = ltEnd - ltStart;
+
+    if (lineNum < 25 && author === '佚名' && trimmedLen > 0 && trimmedLen <= 60) {
+      const lineStr = normalized.slice(ltStart, ltEnd);
+      const authorMatch = lineStr.match(TXT_AUTHOR_REGEX);
+      if (authorMatch && authorMatch[1].trim().length <= 30) {
+        author = authorMatch[1].trim();
       }
-      currentTitle = trimmed;
-    } else {
-      currentLines.push(line);
     }
+
+    let isHeader = false;
+    if (trimmedLen > 0 && trimmedLen <= 65) {
+      const trimmedStr = normalized.slice(ltStart, ltEnd);
+      if (TXT_CHAPTER_REGEX.test(trimmedStr)) {
+        isHeader = true;
+        if (hasContentLines) {
+          flushRange(currentTitle, currentStart, pos > 0 ? pos - 1 : 0);
+          hasContentLines = false;
+        }
+        currentTitle = trimmedStr;
+        currentStart = nl === -1 ? len : nl + 1;
+      }
+    }
+
+    if (!isHeader) {
+      hasContentLines = true;
+    }
+
+    lineNum++;
+    if (nl === -1) break;
+    pos = nl + 1;
   }
 
-  if (currentLines.length > 0 || chapters.length === 0) {
-    flushChapter(chapters.length === 0 ? rawTitle : currentTitle, currentLines);
+  if (hasContentLines || chapters.length === 0) {
+    flushRange(chapters.length === 0 ? rawTitle : currentTitle, currentStart, len);
   }
 
   const totalWords = chapters.reduce((acc, ch) => acc + ch.wordCount, 0);
@@ -412,6 +535,14 @@ function parseTxtBuffer(buffer, filename = '未命名小說.txt') {
 }
 
 /**
+ * Parse a .txt novel buffer into metadata and lazily sliced chapters.
+ */
+function parseTxtBuffer(buffer, filename = '未命名小說.txt') {
+  const { text: rawText, encoding } = decodeBuffer(buffer);
+  return parseTxtText(rawText, filename, encoding);
+}
+
+/**
  * Resolve relative path inside an EPUB archive
  */
 function resolveEpubPath(basePath, relativeHref) {
@@ -422,22 +553,93 @@ function resolveEpubPath(basePath, relativeHref) {
   return combined.replace(/^\/+/, '');
 }
 
-/**
- * Parse an .epub buffer into metadata, chapters, and asset resolver.
- */
-function parseEpubBuffer(buffer, filename = '未命名小說.epub', bookId = '') {
-  const zip = new AdmZip(buffer);
+const MAX_ZIP_CACHE_ITEMS = 8;
+const zipCache = new Map();
+const zipWeakCache = new WeakMap();
+
+const ASSET_MIME_MAP = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.svg': 'image/svg+xml'
+};
+
+function clearZipCache() {
+  zipCache.clear();
+}
+
+function normalizeZipEntryPath(p) {
+  return String(p || '')
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/^\/+/, '');
+}
+
+function buildZipEntryMap(zip) {
   const entries = zip.getEntries();
   const entryMap = new Map();
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (!entryMap.has(e.entryName)) entryMap.set(e.entryName, e);
+    const eNorm = normalizeZipEntryPath(e.entryName);
+    if (!entryMap.has(eNorm)) entryMap.set(eNorm, e);
+    try {
+      const eDecoded = normalizeZipEntryPath(decodeURIComponent(eNorm));
+      if (!entryMap.has(eDecoded)) entryMap.set(eDecoded, e);
+    } catch (_) {}
+  }
+  return { zip, entries, entryMap };
+}
 
-  for (const entry of entries) {
-    entryMap.set(entry.entryName, entry);
-    entryMap.set(decodeURIComponent(entry.entryName), entry);
+function getCachedZip(buffer, cacheKey = null) {
+  if (cacheKey) {
+    const hit = zipCache.get(cacheKey);
+    if (hit) {
+      zipCache.delete(cacheKey);
+      zipCache.set(cacheKey, hit);
+      return hit;
+    }
+  } else if (buffer && typeof buffer === 'object' && zipWeakCache.has(buffer)) {
+    return zipWeakCache.get(buffer);
   }
 
+  const zip = new AdmZip(buffer);
+  const record = buildZipEntryMap(zip);
+
+  if (cacheKey) {
+    zipCache.set(cacheKey, record);
+    if (zipCache.size > MAX_ZIP_CACHE_ITEMS) {
+      const oldestKey = zipCache.keys().next().value;
+      zipCache.delete(oldestKey);
+    }
+  } else if (buffer && typeof buffer === 'object') {
+    zipWeakCache.set(buffer, record);
+  }
+  return record;
+}
+
+/**
+ * Parse an .epub buffer into metadata, lazily parsed chapters, and cached zip structure.
+ */
+function parseEpubBuffer(buffer, filename = '未命名小說.epub', bookId = '', cacheKey = null) {
+  const { entries, entryMap } = getCachedZip(buffer, cacheKey);
+
+  const lookupEntry = (entryPath) => {
+    const normalized = normalizeZipEntryPath(entryPath);
+    if (entryMap.has(normalized)) return entryMap.get(normalized);
+    try {
+      const decoded = normalizeZipEntryPath(decodeURIComponent(normalized));
+      if (entryMap.has(decoded)) return entryMap.get(decoded);
+    } catch (_) {}
+    return null;
+  };
+
   const getEntryText = (entryPath) => {
-    const normalized = entryPath.replace(/^\/+/, '');
-    const entry = entryMap.get(normalized);
+    const entry = lookupEntry(entryPath);
     if (!entry) return null;
     const { text } = decodeBuffer(entry.getData());
     return text;
@@ -458,7 +660,7 @@ function parseEpubBuffer(buffer, filename = '未命名小說.epub', bookId = '')
 
   let title = path.basename(filename, path.extname(filename));
   let author = '佚名';
-  let description = '';
+  let opfDescription = '';
   const manifest = new Map();
   const spineIds = [];
   let tocId = '';
@@ -474,7 +676,7 @@ function parseEpubBuffer(buffer, filename = '未命名小說.epub', bookId = '')
 
       if (dcTitle) title = dcTitle;
       if (dcCreator) author = dcCreator;
-      if (dcDesc) description = cheerio.load(dcDesc).text().trim();
+      if (dcDesc) opfDescription = cheerio.load(dcDesc).text().trim();
 
       $opf('manifest > item').each((_, el) => {
         const id = $opf(el).attr('id');
@@ -502,7 +704,6 @@ function parseEpubBuffer(buffer, filename = '未命名小說.epub', bookId = '')
   // 2. Parse TOC mapping (filepath -> chapter title)
   const tocTitleMap = new Map();
 
-  // Check EPUB3 nav document first
   if (navHref) {
     const navHtml = getEntryText(navHref);
     if (navHtml) {
@@ -520,7 +721,6 @@ function parseEpubBuffer(buffer, filename = '未命名小說.epub', bookId = '')
     }
   }
 
-  // Check EPUB2 NCX document
   let ncxPath = '';
   if (tocId && manifest.has(tocId)) {
     ncxPath = manifest.get(tocId).fullPath;
@@ -550,13 +750,8 @@ function parseEpubBuffer(buffer, filename = '未命名小說.epub', bookId = '')
     }
   }
 
-  // 3. Extract spine chapters in reading order
-  const chapters = [];
-  const spineItems = spineIds
-    .map((id) => manifest.get(id))
-    .filter(Boolean);
-
-  // Fallback if spine is empty: find all xhtml/html entries
+  // 3. Build lazy spine chapters in reading order (cheerio runs only on first chapter access)
+  const spineItems = spineIds.map((id) => manifest.get(id)).filter(Boolean);
   const htmlTargets =
     spineItems.length > 0
       ? spineItems
@@ -564,194 +759,262 @@ function parseEpubBuffer(buffer, filename = '未命名小說.epub', bookId = '')
           .filter((e) => /\.(xhtml|html|htm)$/i.test(e.entryName) && !e.entryName.includes('nav'))
           .map((e) => ({ fullPath: e.entryName }));
 
-  htmlTargets.forEach((item, idx) => {
-    const rawHtml = getEntryText(item.fullPath);
-    if (!rawHtml) return;
+  const encodedBookId = bookId ? encodeURIComponent(bookId) : '';
+  const chapters = [];
 
-    const $ = cheerio.load(rawHtml);
-    $('script, style, link, meta, noscript').remove();
+  for (let i = 0; i < htmlTargets.length; i++) {
+    const item = htmlTargets[i];
+    const entry = lookupEntry(item.fullPath);
+    if (!entry || entry.isDirectory) continue;
 
-    // Extract heading if not in TOC
-    let chTitle = tocTitleMap.get(item.fullPath) || '';
-    if (!chTitle) {
-      chTitle =
-        $('h1, h2, h3, title')
-          .first()
-          .text()
-          .replace(/\s+/g, ' ')
-          .trim() || '';
-    }
+    const chIndex = chapters.length;
+    const tocTitle = tocTitleMap.get(item.fullPath) || '';
+    const rawByteSize = (entry.header && entry.header.size) || 0;
+    const estimatedWords = rawByteSize > 0 ? Math.max(1, Math.round(rawByteSize / 3)) : 0;
 
-    // Rewrite image src to point to our on-demand asset endpoint
-    $('img, image').each((_, imgEl) => {
-      const srcAttr = $(imgEl).attr('src') || $(imgEl).attr('xlink:href') || '';
-      if (srcAttr && !srcAttr.startsWith('data:') && !srcAttr.startsWith('http')) {
-        const resolvedImg = resolveEpubPath(item.fullPath, srcAttr);
-        if (bookId) {
-          $(imgEl).attr('src', `/api/books/${encodeURIComponent(bookId)}/asset/${resolvedImg}`);
+    let extracted = false;
+    let cachedTitle = tocTitle || `第 ${chIndex + 1} 節`;
+    let cachedContent = '';
+    let cachedBlocks = [];
+    let cachedWordCount = estimatedWords;
+
+    const ensureExtracted = () => {
+      if (extracted) return;
+      extracted = true;
+      const rawHtml = decodeBuffer(entry.getData()).text;
+      if (!rawHtml) {
+        cachedContent = '';
+        cachedBlocks = [];
+        cachedWordCount = 0;
+        return;
+      }
+
+      const $ = cheerio.load(rawHtml);
+      $('script, style, link, meta, noscript').remove();
+
+      if (!tocTitle) {
+        const headingTitle =
+          $('h1, h2, h3, title')
+            .first()
+            .text()
+            .replace(/\s+/g, ' ')
+            .trim() || '';
+        if (headingTitle) cachedTitle = headingTitle;
+      }
+
+      $('img, image').each((_, imgEl) => {
+        const srcAttr = $(imgEl).attr('src') || $(imgEl).attr('xlink:href') || '';
+        if (srcAttr && !srcAttr.startsWith('data:') && !srcAttr.startsWith('http')) {
+          const resolvedImg = resolveEpubPath(item.fullPath, srcAttr);
+          if (encodedBookId) {
+            $(imgEl).attr('src', `/api/books/${encodedBookId}/asset/${resolvedImg}`);
+          }
+        }
+      });
+
+      const blocks = [];
+      const bodyEl = $('body').length > 0 ? $('body') : $.root();
+
+      bodyEl.find('h1, h2, h3, h4, p, div, li, blockquote, img').each((_, el) => {
+        const tag = (el.tagName || '').toLowerCase();
+        if (tag === 'img') {
+          const src = $(el).attr('src');
+          if (src) {
+            blocks.push({ type: 'image', src, alt: $(el).attr('alt') || '' });
+          }
+          return;
+        }
+        if (tag === 'div' && $(el).find('p, div, h1, h2, h3, h4, blockquote').length > 0) {
+          return;
+        }
+        const text = $(el).text().replace(/\s+/g, ' ').trim();
+        if (text) {
+          blocks.push({
+            type: /^h[1-4]$/.test(tag) ? 'heading' : 'paragraph',
+            text
+          });
+        }
+      });
+
+      if (blocks.length === 0) {
+        const plain = bodyEl.text().trim();
+        if (plain) {
+          plain.split(/\n+/).forEach((line) => {
+            const t = line.trim();
+            if (t) blocks.push({ type: 'paragraph', text: t });
+          });
+        }
+      }
+
+      const plainParts = [];
+      for (let b = 0; b < blocks.length; b++) {
+        if (blocks[b].text) plainParts.push(blocks[b].text);
+      }
+      cachedBlocks = blocks;
+      cachedContent = plainParts.join('\n\n');
+      cachedWordCount = countNonWsInRange(cachedContent, 0, cachedContent.length);
+    };
+
+    const chObj = { index: chIndex };
+    Object.defineProperties(chObj, {
+      title: {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return cachedTitle;
+        },
+        set(val) {
+          cachedTitle = val;
+        }
+      },
+      content: {
+        enumerable: true,
+        configurable: true,
+        get() {
+          ensureExtracted();
+          return cachedContent;
+        },
+        set(val) {
+          ensureExtracted();
+          cachedContent = val;
+        }
+      },
+      blocks: {
+        enumerable: true,
+        configurable: true,
+        get() {
+          ensureExtracted();
+          return cachedBlocks;
+        },
+        set(val) {
+          ensureExtracted();
+          cachedBlocks = val;
+        }
+      },
+      wordCount: {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return cachedWordCount;
+        },
+        set(val) {
+          cachedWordCount = val;
         }
       }
     });
+    chapters.push(chObj);
+  }
 
-    // Build clean paragraphs and HTML blocks
-    const blocks = [];
-    const bodyEl = $('body').length > 0 ? $('body') : $.root();
-
-    // Extract structured paragraphs and images
-    bodyEl.find('h1, h2, h3, h4, p, div, li, blockquote, img').each((_, el) => {
-      const tag = (el.tagName || '').toLowerCase();
-      if (tag === 'img') {
-        const src = $(el).attr('src');
-        if (src) {
-          blocks.push({ type: 'image', src, alt: $(el).attr('alt') || '' });
-        }
-        return;
-      }
-      // Skip container divs that have nested block elements to avoid duplication
-      if (tag === 'div' && $(el).find('p, div, h1, h2, h3, h4, blockquote').length > 0) {
-        return;
-      }
-      const text = $(el).text().replace(/\s+/g, ' ').trim();
-      if (text) {
-        blocks.push({
-          type: /^h[1-4]$/.test(tag) ? 'heading' : 'paragraph',
-          text
-        });
-      }
-    });
-
-    // Fallback to plain body text if no standard block tags matched
-    if (blocks.length === 0) {
-      const plain = bodyEl.text().trim();
-      if (plain) {
-        plain.split(/\n+/).forEach((line) => {
-          const t = line.trim();
-          if (t) blocks.push({ type: 'paragraph', text: t });
-        });
-      }
-    }
-
-    const plainContent = blocks
-      .filter((b) => b.text)
-      .map((b) => b.text)
-      .join('\n\n');
-
-    const wordCount = plainContent.replace(/\s+/g, '').length;
-    if (wordCount === 0 && blocks.length === 0) return;
-
-    if (!chTitle) {
-      chTitle = `第 ${chapters.length + 1} 節`;
-    }
-
-    chapters.push({
-      index: chapters.length,
-      title: chTitle,
-      content: plainContent,
-      blocks,
-      wordCount
-    });
-  });
-
-  const totalWords = chapters.reduce((acc, ch) => acc + ch.wordCount, 0);
-
-  return {
+  const parsed = {
     title,
     author,
-    description: description || (chapters[0] ? chapters[0].content.slice(0, 180) : ''),
     encoding: 'UTF-8',
     format: 'epub',
     totalChapters: chapters.length,
-    totalWords,
     chapters
   };
+
+  let cachedDesc = opfDescription;
+  Object.defineProperty(parsed, 'description', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (!cachedDesc && chapters[0]) {
+        cachedDesc = chapters[0].content.slice(0, 180);
+      }
+      return cachedDesc || '';
+    },
+    set(val) {
+      cachedDesc = val;
+    }
+  });
+
+  Object.defineProperty(parsed, 'totalWords', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      let sum = 0;
+      for (let i = 0; i < chapters.length; i++) sum += chapters[i].wordCount;
+      return sum;
+    }
+  });
+
+  return parsed;
 }
 
 /**
- * Extract a binary asset from an EPUB or CBZ ZIP buffer by its internal path
+ * Extract a binary asset from an EPUB or CBZ ZIP buffer in O(1) using cached entryMap.
  */
-function getEpubAsset(buffer, assetPath) {
-  const zip = new AdmZip(buffer);
-  const cleanNormalized = String(assetPath || '')
-    .replace(/\\/g, '/')
-    .replace(/^(\.\/)+/, '')
-    .replace(/^\/+/, '');
+function getEpubAsset(buffer, assetPath, cacheKey = null) {
+  const { entryMap } = getCachedZip(buffer, cacheKey);
+  const cleanNormalized = normalizeZipEntryPath(assetPath);
   let decodedPath = cleanNormalized;
   try {
-    decodedPath = decodeURIComponent(cleanNormalized)
-      .replace(/\\/g, '/')
-      .replace(/^(\.\/)+/, '')
-      .replace(/^\/+/, '');
+    decodedPath = normalizeZipEntryPath(decodeURIComponent(cleanNormalized));
   } catch (_) {}
 
-  let entry = zip.getEntry(cleanNormalized) || zip.getEntry(decodedPath);
-  if (!entry) {
-    entry = zip.getEntries().find((e) => {
-      if (e.isDirectory) return false;
-      const eNorm = e.entryName
-        .replace(/\\/g, '/')
-        .replace(/^(\.\/)+/, '')
-        .replace(/^\/+/, '');
-      return eNorm === cleanNormalized || eNorm === decodedPath;
-    });
-  }
-  if (!entry) return null;
+  const entry = entryMap.get(cleanNormalized) || entryMap.get(decodedPath) || null;
+  if (!entry || entry.isDirectory) return null;
 
   const ext = path.extname(decodedPath || cleanNormalized).toLowerCase();
-  const mimeMap = {
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.png': 'image/png',
-    '.gif': 'image/gif',
-    '.webp': 'image/webp',
-    '.bmp': 'image/bmp',
-    '.avif': 'image/avif',
-    '.svg': 'image/svg+xml'
-  };
-
   return {
     data: entry.getData(),
-    contentType: mimeMap[ext] || 'application/octet-stream'
+    contentType: ASSET_MIME_MAP[ext] || 'application/octet-stream'
   };
 }
 
 /**
- * Decompress a PalmDOC LZ77 compressed record buffer used by MOBI / AZW files
+ * Decompress a PalmDOC LZ77 compressed record buffer using a preallocated growable Buffer.
  */
 function decompressPalmDocRecord(buf) {
-  const out = [];
-  let i = 0;
   const len = buf.length;
+  let out = Buffer.allocUnsafe(Math.max(4096, len * 2));
+  let cap = out.length;
+  let outPos = 0;
 
+  const grow = (needed) => {
+    let nextSize = cap * 2;
+    while (nextSize < needed) nextSize *= 2;
+    const next = Buffer.allocUnsafe(nextSize);
+    out.copy(next, 0, 0, outPos);
+    out = next;
+    cap = nextSize;
+  };
+
+  let i = 0;
   while (i < len) {
     const c = buf[i++];
     if (c === 0x00) {
-      out.push(0x00);
+      if (outPos + 1 > cap) grow(outPos + 1);
+      out[outPos++] = 0x00;
     } else if (c >= 0x01 && c <= 0x08) {
-      for (let j = 0; j < c && i < len; j++) {
-        out.push(buf[i++]);
+      const count = c < len - i ? c : len - i;
+      if (outPos + count > cap) grow(outPos + count);
+      for (let j = 0; j < count; j++) {
+        out[outPos++] = buf[i++];
       }
     } else if (c >= 0x09 && c <= 0x7f) {
-      out.push(c);
+      if (outPos + 1 > cap) grow(outPos + 1);
+      out[outPos++] = c;
     } else if (c >= 0x80 && c <= 0xbf) {
       if (i >= len) break;
       const next = buf[i++];
       const pair = (c << 8) | next;
       const distance = (pair >> 3) & 0x07ff;
       const length = (pair & 0x07) + 3;
-      const startPos = out.length - distance;
+      if (outPos + length > cap) grow(outPos + length);
+      const startPos = outPos - distance;
       for (let j = 0; j < length; j++) {
-        if (startPos + j >= 0 && startPos + j < out.length) {
-          out.push(out[startPos + j]);
-        } else {
-          out.push(0x20);
-        }
+        const srcIdx = startPos + j;
+        out[outPos++] = srcIdx >= 0 && srcIdx < outPos ? out[srcIdx] : 0x20;
       }
     } else {
-      // 0xC0 - 0xFF: space (0x20) followed by (c ^ 0x80)
-      out.push(0x20, c ^ 0x80);
+      if (outPos + 2 > cap) grow(outPos + 2);
+      out[outPos++] = 0x20;
+      out[outPos++] = c ^ 0x80;
     }
   }
-  return Buffer.from(out);
+  return out.subarray(0, outPos);
 }
 
 /**
@@ -1117,11 +1380,11 @@ function assembleKf8Sections(rawMlBuffer, getRecord, skelIdx, fragIdx, ncxIdx, e
       })
       .sort((a, b) => a.insertPos - b.insertPos);
 
-    let assembledBuf = skelBuf;
-    let delta = 0;
     let titleFromNcx = ncxTitleByFileNum.get(sIdx) || ncxTitleByPos.get(skelStart) || '';
+    const insertions = [];
 
-    for (const p of pieces) {
+    for (let i = 0; i < pieces.length; i++) {
+      const p = pieces[i];
       if (!titleFromNcx && p.cncxOff !== undefined) {
         const maybe = frag.readCncxString(p.cncxOff).replace(/\s+/g, ' ').trim();
         if (maybe) titleFromNcx = maybe;
@@ -1131,19 +1394,31 @@ function assembleKf8Sections(rawMlBuffer, getRecord, skelIdx, fragIdx, ncxIdx, e
       }
       // Handle both absolute rawML offsets (insertPos >= skelStart) and file-relative offsets
       const basePos = p.insertPos >= skelStart ? p.insertPos - skelStart : p.insertPos;
-      const insertAt =
-        basePos <= skelBuf.length
-          ? Math.max(0, Math.min(assembledBuf.length, basePos + delta))
-          : Math.max(0, Math.min(assembledBuf.length, basePos));
-      assembledBuf = Buffer.concat([
-        assembledBuf.subarray(0, insertAt),
-        p.fRaw,
-        assembledBuf.subarray(insertAt)
-      ]);
-      delta += p.fRaw.length;
+      const insertAt = Math.max(0, Math.min(skelBuf.length, basePos));
+      insertions.push({ insertAt, order: i, fRaw: p.fRaw });
     }
 
-    const html = pieces.length > 0 ? iconv.decode(assembledBuf, encName) : skelHtml;
+    let html = skelHtml;
+    if (insertions.length > 0) {
+      insertions.sort((a, b) => a.insertAt - b.insertAt || a.order - b.order);
+      const chunks = [];
+      let cursor = 0;
+      for (let i = 0; i < insertions.length; i++) {
+        const ins = insertions[i];
+        if (ins.insertAt > cursor) {
+          chunks.push(skelBuf.subarray(cursor, ins.insertAt));
+          cursor = ins.insertAt;
+        }
+        if (ins.fRaw.length > 0) {
+          chunks.push(ins.fRaw);
+        }
+      }
+      if (cursor < skelBuf.length) {
+        chunks.push(skelBuf.subarray(cursor));
+      }
+      const assembledBuf = Buffer.concat(chunks);
+      html = encName === 'utf8' ? decodeUtf8Native(assembledBuf) : iconv.decode(assembledBuf, encName);
+    }
     sections.push({ index: sIdx, title: titleFromNcx, html });
   }
 
@@ -1773,20 +2048,23 @@ function joinReflowedLines(prev, next) {
   return prev + next;
 }
 
+const PDF_CJK_CHAR_CLASS = '[\\u2E80-\\u9FFF\\uF900-\\uFAFF\\uFE30-\\uFE4F\\uFF00-\\uFFEF]';
+const PDF_SPACED_SINGLE_CJK_REGEX = new RegExp(`(?:^|\\s)${PDF_CJK_CHAR_CLASS}\\s+${PDF_CJK_CHAR_CLASS}\\s+${PDF_CJK_CHAR_CLASS}`);
+const PDF_CJK_GAP_CLASS = '[\\u2E80-\\u9FFF\\uF900-\\uFAFF\\uFE30-\\uFE4F\\uFF00-\\uFFEF「」『』《》〈〉【】〔〕（）—…]';
+const PDF_CJK_SPACING_GAP_REGEX = new RegExp(`(${PDF_CJK_GAP_CLASS})[ \\t]+(?=${PDF_CJK_GAP_CLASS})`, 'g');
+
 /**
  * Remove artificial single-space gaps between individual CJK characters caused by PDF TJ positioning
  * (e.g. "他 走 進 了 房 間" -> "他走進了房間"), while preserving normal spaces in titles like "第一章 初入江湖".
  */
 function normalizePdfLineSpacing(line) {
-  const cjkChar = '[\\u2E80-\\u9FFF\\uF900-\\uFAFF\\uFE30-\\uFE4F\\uFF00-\\uFFEF]';
-  const spacedSingleCjkRegex = new RegExp(`(?:^|\\s)${cjkChar}\\s+${cjkChar}\\s+${cjkChar}`, '');
-  if (!spacedSingleCjkRegex.test(line)) {
+  if (!line || (line.indexOf(' ') === -1 && line.indexOf('\t') === -1)) {
     return line;
   }
-  const cjkClass =
-    '[\\u2E80-\\u9FFF\\uF900-\\uFAFF\\uFE30-\\uFE4F\\uFF00-\\uFFEF「」『』《》〈〉【】〔〕（）—…]';
-  const re = new RegExp(`(${cjkClass})[ \\t]+(?=${cjkClass})`, 'g');
-  return line.replace(re, '$1');
+  if (!PDF_SPACED_SINGLE_CJK_REGEX.test(line)) {
+    return line;
+  }
+  return line.replace(PDF_CJK_SPACING_GAP_REGEX, '$1');
 }
 
 /**
@@ -1798,7 +2076,7 @@ function normalizePdfLineSpacing(line) {
  *    true paragraph breaks, chapter headings, dialogue lines, and indented paragraphs.
  */
 function reflowPdfText(pagesOrText, options = {}) {
-  const { stripHeadersFooters = true, mergeBrokenLines = true } = options;
+  const { stripHeadersFooters = true, mergeBrokenLines = true, trackPageIndex = false } = options;
 
   const rawPages = Array.isArray(pagesOrText)
     ? pagesOrText.map((p) => String(p || ''))
@@ -1840,7 +2118,8 @@ function reflowPdfText(pagesOrText, options = {}) {
   const cleanedLines = [];
   let rawLineCount = 0;
 
-  for (const lines of pageLinesList) {
+  for (let pageIdx = 0; pageIdx < pageLinesList.length; pageIdx++) {
+    const lines = pageLinesList[pageIdx];
     let firstIdx = -1;
     let lastIdx = -1;
     for (let i = 0; i < lines.length; i++) {
@@ -1856,7 +2135,7 @@ function reflowPdfText(pagesOrText, options = {}) {
       const trimmed = rawLine.trim();
 
       if (!trimmed) {
-        cleanedLines.push({ raw: '', trimmed: '', isBlank: true, isIndented: false });
+        cleanedLines.push({ raw: '', trimmed: '', isBlank: true, isIndented: false, pageIdx });
         continue;
       }
 
@@ -1878,14 +2157,22 @@ function reflowPdfText(pagesOrText, options = {}) {
         raw: rawLine,
         trimmed: normalizedTrimmed,
         isBlank: false,
-        isIndented
+        isIndented,
+        pageIdx
       });
     }
   }
 
   if (!mergeBrokenLines) {
-    const paragraphs = cleanedLines.filter((l) => !l.isBlank).map((l) => l.trimmed);
-    return {
+    const paragraphs = [];
+    const paragraphPages = trackPageIndex ? [] : null;
+    for (const l of cleanedLines) {
+      if (!l.isBlank) {
+        paragraphs.push(l.trimmed);
+        if (paragraphPages) paragraphPages.push(l.pageIdx);
+      }
+    }
+    const res = {
       paragraphs,
       text: paragraphs.join('\n\n'),
       stats: {
@@ -1894,6 +2181,8 @@ function reflowPdfText(pagesOrText, options = {}) {
         removedArtifacts
       }
     };
+    if (paragraphPages) res.paragraphPages = paragraphPages;
+    return res;
   }
 
   // Compute typical full-line visual width (75th percentile)
@@ -1908,17 +2197,24 @@ function reflowPdfText(pagesOrText, options = {}) {
       : 60;
 
   const paragraphs = [];
+  const paragraphPages = trackPageIndex ? [] : null;
   let currentPara = '';
+  let currentParaPage = 0;
   let prevLineWidth = 0;
+
+  const pushPara = () => {
+    paragraphs.push(currentPara);
+    if (paragraphPages) paragraphPages.push(currentParaPage);
+    currentPara = '';
+    prevLineWidth = 0;
+  };
 
   for (let i = 0; i < cleanedLines.length; i++) {
     const item = cleanedLines[i];
 
     if (item.isBlank) {
       if (currentPara) {
-        paragraphs.push(currentPara);
-        currentPara = '';
-        prevLineWidth = 0;
+        pushPara();
       }
       continue;
     }
@@ -1929,11 +2225,10 @@ function reflowPdfText(pagesOrText, options = {}) {
 
     if (!currentPara) {
       currentPara = line;
+      currentParaPage = item.pageIdx;
       prevLineWidth = lineWidth;
       if (isHeading) {
-        paragraphs.push(currentPara);
-        currentPara = '';
-        prevLineWidth = 0;
+        pushPara();
       }
       continue;
     }
@@ -1949,13 +2244,12 @@ function reflowPdfText(pagesOrText, options = {}) {
       (prevEndsWithTerminal && (prevWasShortLine || nextStartsNewBlock));
 
     if (shouldStartNewParagraph) {
-      paragraphs.push(currentPara);
+      pushPara();
       currentPara = line;
+      currentParaPage = item.pageIdx;
       prevLineWidth = lineWidth;
       if (isHeading) {
-        paragraphs.push(currentPara);
-        currentPara = '';
-        prevLineWidth = 0;
+        pushPara();
       }
     } else {
       currentPara = joinReflowedLines(currentPara, line);
@@ -1964,10 +2258,10 @@ function reflowPdfText(pagesOrText, options = {}) {
   }
 
   if (currentPara) {
-    paragraphs.push(currentPara);
+    pushPara();
   }
 
-  return {
+  const res = {
     paragraphs,
     text: paragraphs.join('\n\n'),
     stats: {
@@ -1976,6 +2270,8 @@ function reflowPdfText(pagesOrText, options = {}) {
       removedArtifacts
     }
   };
+  if (paragraphPages) res.paragraphPages = paragraphPages;
+  return res;
 }
 
 function normalizePdfUnicodeText(str) {
@@ -2437,6 +2733,7 @@ function extractPdfBuiltin(buffer) {
   const fontObjToDescendant = new Map();
   const fontObjToEncoding = new Map();
   const resourceNameToFontObj = new Map();
+  const fontFileObjIds = new Set();
   const globalCMap1Map = new Map();
   const globalCMap2Map = new Map();
 
@@ -2454,6 +2751,13 @@ function extractPdfBuiltin(buffer) {
       const encMatch = dictStr.match(/\/Encoding\s*\/([A-Za-z0-9_.+-]+)/);
       if (encMatch) {
         fontObjToEncoding.set(objId, encMatch[1]);
+      }
+      const fontFileMatch = dictStr.match(/\/FontFile[23]?\s+(\d+)\s+\d+\s+R/g);
+      if (fontFileMatch) {
+        for (const ff of fontFileMatch) {
+          const m = ff.match(/(\d+)\s+\d+\s+R/);
+          if (m) fontFileObjIds.add(parseInt(m[1], 10));
+        }
       }
     }
     const fontDictRegex = /\/([A-Za-z0-9_.+-]+)\s+(\d+)\s+\d+\s+R/g;
@@ -2502,11 +2806,24 @@ function extractPdfBuiltin(buffer) {
 
     if (streamMatch) {
       const dictPart = streamMatch[1];
-      const decompressed = inflatePdfStream(streamMatch[2], dictPart);
-      objectsById.set(objId, { dict: dictPart, stream: decompressed });
       registerFontAndResourceDict(dictPart, objId);
 
-      if (/\/Type\s*\/ObjStm\b/.test(dictPart)) {
+      const isObjStm = /\/Type\s*\/ObjStm\b/.test(dictPart);
+      const isSkippableBinary =
+        !isObjStm &&
+        (fontFileObjIds.has(objId) ||
+          /\/Subtype\s*\/(?:Image|Type1C|CIDFontType0C|OpenType)\b/.test(dictPart) ||
+          /\/FontFile[23]?\b/.test(dictPart) ||
+          /\/Length1\b/.test(dictPart));
+      if (isSkippableBinary) {
+        objectsById.set(objId, { dict: dictPart, stream: null });
+        continue;
+      }
+
+      const decompressed = inflatePdfStream(streamMatch[2], dictPart);
+      objectsById.set(objId, { dict: dictPart, stream: decompressed });
+
+      if (isObjStm) {
         const firstMatch = dictPart.match(/\/First\s+(\d+)/);
         const firstOffset = firstMatch ? parseInt(firstMatch[1], 10) : 0;
         if (firstOffset > 0 && firstOffset < decompressed.length) {
@@ -2841,16 +3158,17 @@ async function parsePdfBuffer(buffer, filename = '未命名文件.pdf', bookId =
     const totalChars = rawFullText.replace(/\s+/g, '').length;
     const textIsGarbled = garbledFallbackDetected || (totalChars > 20 && isGarbledPdfText(rawFullText));
 
-    // If PDF contains clean extractable text (> 20 chars & not garbled), apply Smart PDF Reflow
+    // If PDF contains clean extractable text (> 20 chars & not garbled), apply Smart PDF Reflow once
     if (totalChars > 20 && !textIsGarbled) {
       const fullReflow = reflowPdfText(pages.length > 0 ? pages : rawFullText, {
         stripHeadersFooters: true,
-        mergeBrokenLines: true
+        mergeBrokenLines: true,
+        trackPageIndex: pages.length > 1
       });
       const reflowedFullText = fullReflow.text || rawFullText;
 
-      const txtParsed = parseTxtBuffer(Buffer.from(reflowedFullText, 'utf8'), `${infoTitle}.txt`);
-      const rawTxtParsed = parseTxtBuffer(Buffer.from(rawFullText, 'utf8'), `${infoTitle}.txt`);
+      const txtParsed = parseTxtText(reflowedFullText, `${infoTitle}.txt`, 'UTF8');
+      const rawTxtParsed = parseTxtText(rawFullText, `${infoTitle}.txt`, 'UTF8');
 
       // If standard chapter headings were detected (more than 1 chapter), use them with reflowed content!
       if (txtParsed.chapters.length > 1) {
@@ -2874,11 +3192,21 @@ async function parsePdfBuffer(buffer, filename = '未命名文件.pdf', bookId =
         };
       }
 
-      // Otherwise group every 10 PDF pages into a structured chapter (with both Reflowed & Raw Line modes)
+      // Otherwise group every 10 PDF pages into a structured chapter (reusing the single reflow pass!)
       if (pages.length > 1) {
         const PAGES_PER_CHAPTER = 10;
+        const numGroups = Math.ceil(pages.length / PAGES_PER_CHAPTER);
+        const groupedParas = Array.from({ length: numGroups }, () => []);
+        if (Array.isArray(fullReflow.paragraphPages) && fullReflow.paragraphPages.length === fullReflow.paragraphs.length) {
+          for (let pIdx = 0; pIdx < fullReflow.paragraphs.length; pIdx++) {
+            const gIdx = Math.min(numGroups - 1, Math.floor(fullReflow.paragraphPages[pIdx] / PAGES_PER_CHAPTER));
+            groupedParas[gIdx].push(fullReflow.paragraphs[pIdx]);
+          }
+        }
+
         const chapters = [];
-        for (let i = 0; i < pages.length; i += PAGES_PER_CHAPTER) {
+        for (let g = 0; g < numGroups; g++) {
+          const i = g * PAGES_PER_CHAPTER;
           const slice = pages.slice(i, i + PAGES_PER_CHAPTER);
           const startPage = i + 1;
           const endPage = Math.min(pages.length, i + PAGES_PER_CHAPTER);
@@ -2889,11 +3217,7 @@ async function parsePdfBuffer(buffer, filename = '未命名文件.pdf', bookId =
             .trim();
           if (!rawJoined) continue;
 
-          const sliceReflow = reflowPdfText(slice, {
-            stripHeadersFooters: true,
-            mergeBrokenLines: true
-          });
-          const reflowedJoined = sliceReflow.text.trim() || rawJoined;
+          const reflowedJoined = groupedParas[g].join('\n\n').trim() || rawJoined;
 
           chapters.push({
             index: chapters.length,
@@ -2903,7 +3227,7 @@ async function parsePdfBuffer(buffer, filename = '未命名文件.pdf', bookId =
                 : `第 ${startPage} ~ ${endPage} 頁`,
             content: reflowedJoined,
             rawLineContent: rawJoined,
-            wordCount: reflowedJoined.replace(/\s+/g, '').length
+            wordCount: countNonWsInRange(reflowedJoined, 0, reflowedJoined.length)
           });
         }
 
@@ -3059,7 +3383,7 @@ function parseComicInfoXml(xmlStr) {
  * Supports natural alphanumeric image sorting, subfolder chapter grouping,
  * ComicInfo.xml metadata, and on-demand image asset URLs.
  */
-function parseCbzBuffer(buffer, filename = '未命名漫畫.cbz', bookId = '') {
+function parseCbzBuffer(buffer, filename = '未命名漫畫.cbz', bookId = '', cacheKey = null) {
   const rawTitle = path.basename(filename, path.extname(filename));
 
   // Check if file is actually a RAR archive renamed to .cbz (CBR magic header)
@@ -3097,8 +3421,7 @@ function parseCbzBuffer(buffer, filename = '未命名漫畫.cbz', bookId = '') {
   }
 
   try {
-    const zip = new AdmZip(buffer);
-    const entries = zip.getEntries();
+    const { entries } = getCachedZip(buffer, cacheKey);
 
     let comicMeta = {};
     const comicInfoEntry = entries.find(
@@ -3292,5 +3615,6 @@ module.exports = {
   extractPdfBuiltin,
   getEpubAsset,
   getMobiAsset,
-  getZipAsset: getEpubAsset
+  getZipAsset: getEpubAsset,
+  clearZipCache
 };

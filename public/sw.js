@@ -1,13 +1,11 @@
-const CACHE_NAME = 'nas-novel-shell-v14';
+const CACHE_NAME = 'nas-novel-shell-v15';
 const SHELL_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './manifest.json',
-  './demo-books.json',
-  './vendor/opencc-cn2t.js',
-  './vendor/jszip.min.js'
+  './demo-books.json'
 ];
 
 self.addEventListener('install', (event) => {

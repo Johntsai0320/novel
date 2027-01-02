@@ -14,12 +14,14 @@ const {
   parseCbzBuffer,
   getEpubAsset,
   getMobiAsset,
-  getZipAsset
+  getZipAsset,
+  clearZipCache
 } = require('./parsers');
 const {
   validateWebdavUrl,
   getWebdavOrigin,
   listWebdavNovels,
+  clearWebdavListCache,
   fetchWebdavFileBuffer,
   saveWebdavSyncJson,
   loadWebdavSyncJson
@@ -87,11 +89,38 @@ app.use((req, res, next) => {
 });
 app.use(cors(corsOptions));
 
-// Built-in zero-dependency Gzip compression middleware (cuts JSON/JS/CSS transfer size by ~80%)
-const staticGzipCache = new Map();
+// Built-in zero-dependency Brotli / Gzip compression middleware (cuts JSON/JS/CSS transfer size by ~80%+)
+const staticCompressedCache = new Map();
+const MAX_STATIC_CACHE_ENTRIES = 60;
+const BROTLI_JSON_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } };
+const BROTLI_STATIC_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } };
+
+function pickEncoding(acceptEnc) {
+  const enc = String(acceptEnc || '').toLowerCase();
+  if (enc.includes('br')) return 'br';
+  if (enc.includes('gzip')) return 'gzip';
+  return '';
+}
+
+function isEtagMatched(ifNoneMatch, etag) {
+  if (!ifNoneMatch || !etag) return false;
+  const raw = String(ifNoneMatch).trim();
+  if (raw === '*') return true;
+  const normalize = (t) => t.trim().replace(/^W\//i, '');
+  const target = normalize(etag);
+  return raw.split(',').some((part) => normalize(part) === target);
+}
+
+function getStaticCacheControl(relPath) {
+  const norm = String(relPath || '').replace(/^\/+/, '');
+  if (norm.startsWith('vendor/')) return 'public, max-age=31536000, immutable';
+  if (norm === 'index.html' || norm === 'sw.js') return 'public, max-age=60, must-revalidate';
+  return 'public, max-age=86400, must-revalidate';
+}
+
 app.use((req, res, next) => {
-  const acceptEnc = req.headers['accept-encoding'] || '';
-  if (!acceptEnc.includes('gzip') || req.method === 'HEAD') {
+  const enc = pickEncoding(req.headers['accept-encoding']);
+  if (!enc || req.method === 'HEAD') {
     return next();
   }
   const urlPath = req.path || '';
@@ -99,7 +128,6 @@ app.use((req, res, next) => {
     return next();
   }
 
-  const origJson = res.json.bind(res);
   res.json = (body) => {
     if (res.headersSent || res.writableEnded) return res;
     const jsonStr = JSON.stringify(body);
@@ -107,23 +135,28 @@ app.use((req, res, next) => {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       return res.send(jsonStr);
     }
-    zlib.gzip(Buffer.from(jsonStr, 'utf8'), { level: 1 }, (err, compressed) => {
+    const rawBuf = Buffer.from(jsonStr, 'utf8');
+    const onDone = (err, compressed) => {
       if (res.headersSent || res.writableEnded) return;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
       if (err) {
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
         return res.send(jsonStr);
       }
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Encoding', enc);
       res.setHeader('Vary', 'Accept-Encoding');
       return res.send(compressed);
-    });
+    };
+    if (enc === 'br') {
+      zlib.brotliCompress(rawBuf, BROTLI_JSON_OPTS, onDone);
+    } else {
+      zlib.gzip(rawBuf, { level: 1 }, onDone);
+    }
     return res;
   };
   next();
 });
 
-// Pre-compressed static file handler for public/*.js, *.css, *.html, *.json
+// Pre-compressed static file handler for public/*.js, *.css, *.html, *.json, *.svg with ETag/304
 const PUBLIC_DIR = path.resolve(path.join(__dirname, '..', 'public'));
 const STATIC_MIME_MAP = {
   '.html': 'text/html; charset=utf-8',
@@ -140,43 +173,68 @@ app.use((req, res, next) => {
   const ext = path.extname(fullPath).toLowerCase();
   const mime = STATIC_MIME_MAP[ext];
   if (!mime) return next();
-  const acceptEnc = req.headers['accept-encoding'] || '';
-  if (!acceptEnc.includes('gzip')) return next();
 
   fs.stat(fullPath, (statErr, st) => {
     if (res.headersSent || res.writableEnded) return;
     if (statErr || !st.isFile()) return next();
-    const cacheKey = `${fullPath}:${st.mtimeMs}:${st.size}`;
-    let gzipBuf = staticGzipCache.get(cacheKey);
-    const sendGz = (buf) => {
+
+    const etag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+    const cacheControl = getStaticCacheControl(rel);
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', cacheControl);
+
+    if (isEtagMatched(req.headers['if-none-match'], etag)) {
+      res.status(304).end();
+      return;
+    }
+
+    const enc = pickEncoding(req.headers['accept-encoding']);
+    if (!enc) return next();
+
+    const cacheKey = `${fullPath}:${st.mtimeMs}:${st.size}:${enc}`;
+    const cachedBuf = staticCompressedCache.get(cacheKey);
+    const sendCompressed = (buf) => {
       if (res.headersSent || res.writableEnded) return;
       res.setHeader('Content-Type', mime);
-      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Encoding', enc);
       res.setHeader('Vary', 'Accept-Encoding');
-      res.setHeader(
-        'Cache-Control',
-        rel.startsWith('vendor/') ? 'public, max-age=86400' : 'public, max-age=60, must-revalidate'
-      );
       res.send(buf);
     };
-    if (gzipBuf) return sendGz(gzipBuf);
+    if (cachedBuf) return sendCompressed(cachedBuf);
+
     fs.readFile(fullPath, (readErr, rawBuf) => {
       if (res.headersSent || res.writableEnded) return;
-      if (readErr) return next();
-      if (rawBuf.length < 512) return next();
-      zlib.gzip(rawBuf, { level: 6 }, (gzErr, gzBuf) => {
+      if (readErr || rawBuf.length < 512) return next();
+      const onCompressed = (compErr, compBuf) => {
         if (res.headersSent || res.writableEnded) return;
-        if (gzErr) return next();
-        if (staticGzipCache.size > 40) staticGzipCache.clear();
-        staticGzipCache.set(cacheKey, gzBuf);
-        sendGz(gzBuf);
-      });
+        if (compErr) return next();
+        if (staticCompressedCache.size >= MAX_STATIC_CACHE_ENTRIES) {
+          const oldestKey = staticCompressedCache.keys().next().value;
+          staticCompressedCache.delete(oldestKey);
+        }
+        staticCompressedCache.set(cacheKey, compBuf);
+        sendCompressed(compBuf);
+      };
+      if (enc === 'br') {
+        zlib.brotliCompress(rawBuf, BROTLI_STATIC_OPTS, onCompressed);
+      } else {
+        zlib.gzip(rawBuf, { level: 6 }, onCompressed);
+      }
     });
   });
 });
 
 app.use(express.json({ limit: '50mb' }));
-app.use(express.static(PUBLIC_DIR, { maxAge: 60000 }));
+app.use(
+  express.static(PUBLIC_DIR, {
+    etag: true,
+    maxAge: 86400000,
+    setHeaders: (res, filePath) => {
+      const rel = path.relative(PUBLIC_DIR, filePath).split(path.sep).join('/');
+      res.setHeader('Cache-Control', getStaticCacheControl(rel));
+    }
+  })
+);
 
 // In-memory LRU caches for parsed books & pre-converted TOC/chapters
 const MAX_CACHE_ITEMS = 16;
@@ -219,10 +277,13 @@ function setRawBufferCache(key, buffer) {
 }
 
 /**
- * Load NAS configuration (local folder + optional WebDAV settings)
+ * Load NAS configuration (in-memory cached, invalidated on saveNasConfig or file mtime change)
  */
-function loadNasConfig() {
-  const defaultCfg = {
+let cachedNasConfig = null;
+let cachedNasConfigMtimeMs = -1;
+
+function getDefaultNasConfig() {
+  return {
     webdavUrl: process.env.WEBDAV_URL || '',
     webdavUsername: process.env.WEBDAV_USERNAME || '',
     webdavPassword: process.env.WEBDAV_PASSWORD || '',
@@ -230,69 +291,104 @@ function loadNasConfig() {
     enableWebdav: Boolean(process.env.WEBDAV_URL),
     accessPin: process.env.ACCESS_PIN || ''
   };
+}
 
-  if (fs.existsSync(CONFIG_FILE)) {
-    try {
-      const saved = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-      return { ...defaultCfg, ...saved };
-    } catch (_) {
-      return defaultCfg;
+function loadNasConfig() {
+  try {
+    const st = fs.statSync(CONFIG_FILE);
+    if (cachedNasConfig && st.mtimeMs === cachedNasConfigMtimeMs) {
+      return cachedNasConfig;
     }
+    const saved = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    cachedNasConfig = { ...getDefaultNasConfig(), ...saved };
+    cachedNasConfigMtimeMs = st.mtimeMs;
+    return cachedNasConfig;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      if (cachedNasConfig && cachedNasConfigMtimeMs === 0) {
+        return cachedNasConfig;
+      }
+      cachedNasConfig = getDefaultNasConfig();
+      cachedNasConfigMtimeMs = 0;
+      return cachedNasConfig;
+    }
+    return cachedNasConfig || getDefaultNasConfig();
   }
-  return defaultCfg;
 }
 
 function saveNasConfig(newCfg) {
   const current = loadNasConfig();
   const merged = { ...current, ...newCfg };
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(merged, null, 2), 'utf8');
+  try {
+    cachedNasConfigMtimeMs = fs.statSync(CONFIG_FILE).mtimeMs;
+  } catch (_) {
+    cachedNasConfigMtimeMs = -1;
+  }
+  cachedNasConfig = merged;
   return merged;
 }
 
 /**
- * Load & save multi-device reading synchronization store (in-memory cached + async disk flush)
+ * Load & save multi-device reading synchronization store (in-memory cached + 500ms debounced compact atomic flush)
  */
 let cachedSyncStore = null;
 let cachedSyncMtimeMs = 0;
+let syncStoreDirty = false;
+let syncDebounceTimer = null;
+let syncWriteQueue = Promise.resolve();
+const SYNC_DEBOUNCE_MS = 500;
 
 function loadSyncStore() {
+  if (syncStoreDirty && cachedSyncStore) {
+    return cachedSyncStore;
+  }
   try {
-    if (fs.existsSync(SYNC_FILE)) {
-      const st = fs.statSync(SYNC_FILE);
-      if (cachedSyncStore && st.mtimeMs === cachedSyncMtimeMs) {
-        return cachedSyncStore;
-      }
-      cachedSyncStore = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf8'));
-      cachedSyncMtimeMs = st.mtimeMs;
+    const st = fs.statSync(SYNC_FILE);
+    if (cachedSyncStore && st.mtimeMs === cachedSyncMtimeMs) {
       return cachedSyncStore;
     }
+    cachedSyncStore = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf8'));
+    cachedSyncMtimeMs = st.mtimeMs;
+    return cachedSyncStore;
   } catch (_) {}
   cachedSyncStore = cachedSyncStore || { profiles: {} };
   return cachedSyncStore;
 }
 
-let syncStoreDirty = false;
-let syncWriteQueue = Promise.resolve();
-
-function saveSyncStore(store) {
-  cachedSyncStore = store;
-  syncStoreDirty = true;
-  const payload = JSON.stringify(store, null, 2);
+function flushSyncStoreAsync() {
+  syncDebounceTimer = null;
+  if (!syncStoreDirty || !cachedSyncStore) return;
+  const payload = JSON.stringify(cachedSyncStore);
+  const tmpFile = `${SYNC_FILE}.tmp`;
   syncWriteQueue = syncWriteQueue
-    .then(() => fs.promises.writeFile(SYNC_FILE, payload, 'utf8'))
+    .then(() => fs.promises.writeFile(tmpFile, payload, 'utf8'))
+    .then(() => fs.promises.rename(tmpFile, SYNC_FILE))
     .then(() => fs.promises.stat(SYNC_FILE))
     .then((st) => {
       cachedSyncMtimeMs = st.mtimeMs;
-      syncStoreDirty = false;
+      if (!syncDebounceTimer) syncStoreDirty = false;
     })
     .catch(() => {});
 }
 
+function saveSyncStore(store) {
+  cachedSyncStore = store;
+  syncStoreDirty = true;
+  if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
+  syncDebounceTimer = setTimeout(flushSyncStoreAsync, SYNC_DEBOUNCE_MS);
+  if (typeof syncDebounceTimer.unref === 'function') syncDebounceTimer.unref();
+}
+
 function flushSyncStoreSync() {
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+  }
   if (!syncStoreDirty || !cachedSyncStore) return;
   try {
     const tmpFile = `${SYNC_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(cachedSyncStore, null, 2), 'utf8');
+    fs.writeFileSync(tmpFile, JSON.stringify(cachedSyncStore), 'utf8');
     fs.renameSync(tmpFile, SYNC_FILE);
     syncStoreDirty = false;
   } catch (_) {}
@@ -562,9 +658,9 @@ async function getParsedBook(bookId, customWebdavHeader = null) {
     const ext = path.extname(relativePath).toLowerCase();
     let parsed;
     if (ext === '.epub') {
-      parsed = parseEpubBuffer(buffer, path.basename(relativePath), bookId);
+      parsed = parseEpubBuffer(buffer, path.basename(relativePath), bookId, mtimeKey);
     } else if (ext === '.cbz') {
-      parsed = parseCbzBuffer(buffer, path.basename(relativePath), bookId);
+      parsed = parseCbzBuffer(buffer, path.basename(relativePath), bookId, mtimeKey);
     } else if (ext === '.pdf') {
       parsed = await parsePdfBuffer(buffer, path.basename(relativePath), bookId);
     } else if (ext === '.mobi' || ext === '.azw3' || ext === '.azw') {
@@ -741,9 +837,40 @@ function parseTimestampMs(val) {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+const zhHantCollator = new Intl.Collator('zh-Hant');
+const convertedTitleCache = new Map();
+const MAX_CONVERTED_TITLE_CACHE = 4096;
+let derivedLibraryIndex = {
+  titleSorted: [],
+  folderBuckets: new Map(),
+  foldersListBase: [],
+  folderCountsBase: {}
+};
+let lastFolderMtimeCheckMs = 0;
+let folderMtimeCheckInFlight = false;
+const FOLDER_MTIME_CHECK_INTERVAL_MS = 60 * 1000;
+
+function convertTextCached(text, convertMode) {
+  if (!text) return '';
+  if (!convertMode || convertMode === 'none') return text;
+  const key = `${convertMode}:${text}`;
+  const hit = convertedTitleCache.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const converted = convertText(text, convertMode);
+  if (convertedTitleCache.size >= MAX_CONVERTED_TITLE_CACHE) {
+    const oldestKey = convertedTitleCache.keys().next().value;
+    convertedTitleCache.delete(oldestKey);
+  }
+  convertedTitleCache.set(key, converted);
+  return converted;
+}
+
 function buildSortedFoldersList(items, dirMtimes = {}) {
   const statsMap = new Map();
-  for (const item of items || []) {
+  for (let i = 0; i < (items || []).length; i++) {
+    const item = items[i];
     const folder = item.originalFolder || item.folder || '未分類書庫';
     let entry = statsMap.get(folder);
     if (!entry) {
@@ -768,29 +895,72 @@ function buildSortedFoldersList(items, dirMtimes = {}) {
     if (b.count !== a.count) {
       return b.count - a.count;
     }
-    return a.folder.localeCompare(b.folder, 'zh-Hant');
+    return zhHantCollator.compare(a.folder, b.folder);
   });
+}
+
+function rebuildLibraryDerivedIndex(items) {
+  const list = Array.isArray(items) ? items : [];
+  const titleSorted = list.slice().sort((a, b) => zhHantCollator.compare(a.filename, b.filename));
+  const folderBuckets = new Map();
+  for (let i = 0; i < titleSorted.length; i++) {
+    const item = titleSorted[i];
+    const f = item.folder || '未分類書庫';
+    let bucket = folderBuckets.get(f);
+    if (!bucket) {
+      bucket = [];
+      folderBuckets.set(f, bucket);
+    }
+    bucket.push(item);
+  }
+  const foldersListBase = buildSortedFoldersList(list, cachedFolderMtimes);
+  const folderCountsBase = {};
+  for (let i = 0; i < foldersListBase.length; i++) {
+    folderCountsBase[foldersListBase[i].folder] = foldersListBase[i].count;
+  }
+  derivedLibraryIndex = {
+    titleSorted,
+    folderBuckets,
+    foldersListBase,
+    folderCountsBase
+  };
+}
+
+function scheduleRefreshLocalFolderMtimes(localItems) {
+  const now = Date.now();
+  if (folderMtimeCheckInFlight || now - lastFolderMtimeCheckMs < FOLDER_MTIME_CHECK_INTERVAL_MS) {
+    return;
+  }
+  lastFolderMtimeCheckMs = now;
+  folderMtimeCheckInFlight = true;
+  refreshLocalFolderMtimes(localItems)
+    .catch(() => {})
+    .finally(() => {
+      folderMtimeCheckInFlight = false;
+    });
 }
 
 async function refreshLocalFolderMtimes(localItems) {
   if (!Array.isArray(localItems) || localItems.length === 0) return;
-  const uniqueFolders = new Set();
-  for (const item of localItems) {
-    if (item.source === 'local' && item.folder) {
-      uniqueFolders.add(item.folder);
-    }
-  }
-  if (uniqueFolders.size > 300) return;
+  const uniqueFolders = derivedLibraryIndex.folderBuckets.size > 0
+    ? Array.from(derivedLibraryIndex.folderBuckets.keys())
+    : Array.from(new Set(localItems.filter((it) => it.source === 'local' && it.folder).map((it) => it.folder)));
+  if (uniqueFolders.length > 300) return;
 
   let detectedNewerThanScan = false;
+  let mtimeChanged = false;
   await Promise.all(
-    Array.from(uniqueFolders).map(async (folder) => {
-      const dirPath = folder === '未分類書庫' ? NOVELS_DIR : path.join(NOVELS_DIR, folder);
-      if (!dirPath.startsWith(NOVELS_DIR)) return;
+    uniqueFolders.map(async (folder) => {
+      const dirPath =
+        folder === '未分類書庫' ? NOVELS_DIR : resolveSafeChildPath(NOVELS_DIR, folder);
+      if (!dirPath) return;
       try {
         const st = await fs.promises.stat(dirPath);
         if (st && st.mtimeMs) {
-          cachedFolderMtimes[folder] = st.mtimeMs;
+          if (cachedFolderMtimes[folder] !== st.mtimeMs) {
+            cachedFolderMtimes[folder] = st.mtimeMs;
+            mtimeChanged = true;
+          }
           if (lastScanTime > 0 && st.mtimeMs > lastScanTime) {
             detectedNewerThanScan = true;
           }
@@ -798,6 +968,16 @@ async function refreshLocalFolderMtimes(localItems) {
       } catch (_) {}
     })
   );
+
+  if (mtimeChanged && Array.isArray(cachedNovelsIndex)) {
+    const foldersListBase = buildSortedFoldersList(cachedNovelsIndex, cachedFolderMtimes);
+    const folderCountsBase = {};
+    for (let i = 0; i < foldersListBase.length; i++) {
+      folderCountsBase[foldersListBase[i].folder] = foldersListBase[i].count;
+    }
+    derivedLibraryIndex.foldersListBase = foldersListBase;
+    derivedLibraryIndex.folderCountsBase = folderCountsBase;
+  }
 
   if (detectedNewerThanScan) {
     refreshNovelsIndexInBackground().catch(() => {});
@@ -831,6 +1011,7 @@ function loadDiskIndexCache() {
       cachedFolderMtimes =
         raw.folderMtimes && typeof raw.folderMtimes === 'object' ? raw.folderMtimes : {};
       lastScanTime = raw.scannedAt || 0;
+      rebuildLibraryDerivedIndex(cachedNovelsIndex);
       if (!raw.folderMtimes) {
         refreshNovelsIndexInBackground().catch(() => {});
       }
@@ -876,6 +1057,7 @@ function refreshNovelsIndexInBackground() {
       cachedNovelsIndex = scanned;
       cachedFolderMtimes = nextFolderMtimes;
       lastScanTime = Date.now();
+      rebuildLibraryDerivedIndex(scanned);
       console.log(`[Cache] Indexed ${cachedNovelsIndex.length} novels.`);
       saveDiskIndexCache(scanned, nextFolderMtimes);
       return scanned;
@@ -921,6 +1103,7 @@ app.get('/api/books', async (req, res) => {
 
     const localFiles = await getCachedNovelsListAsync();
     let allFiles = localFiles;
+    let hasRemoteFiles = false;
 
     // Optional WebDAV addition if enabled
     const cfg = loadNasConfig();
@@ -940,16 +1123,30 @@ app.get('/api/books', async (req, res) => {
     if (activeWebdav && activeWebdav.url) {
       try {
         const remoteFiles = await listWebdavNovels(activeWebdav);
-        allFiles = allFiles.concat(remoteFiles);
+        if (remoteFiles.length > 0) {
+          allFiles = localFiles.concat(remoteFiles);
+          hasRemoteFiles = true;
+        }
       } catch (err) {}
     }
 
-    await refreshLocalFolderMtimes(localFiles);
+    // Non-blocking, 60s-throttled directory mtime check
+    scheduleRefreshLocalFolderMtimes(localFiles);
 
-    // Filter books by folder, format, and boolean search first
-    let filtered = allFiles;
-    if (folderFilter !== 'ALL') {
-      filtered = filtered.filter((item) => item.folder === folderFilter);
+    // Filter books using pre-sorted buckets when possible so sortBy='title' needs zero re-sort
+    let filtered;
+    const usePreSortedLocal = !hasRemoteFiles && derivedLibraryIndex.titleSorted.length === localFiles.length;
+    if (usePreSortedLocal) {
+      if (folderFilter !== 'ALL') {
+        filtered = derivedLibraryIndex.folderBuckets.get(folderFilter) || [];
+      } else {
+        filtered = derivedLibraryIndex.titleSorted;
+      }
+    } else {
+      filtered = allFiles;
+      if (folderFilter !== 'ALL') {
+        filtered = filtered.filter((item) => item.folder === folderFilter);
+      }
     }
     if (formatFilter !== 'ALL') {
       filtered = filtered.filter((item) => item.format === formatFilter);
@@ -969,7 +1166,8 @@ app.get('/api/books', async (req, res) => {
     const readCounts = { ALL: filtered.length, unread: 0, reading: 0, finished: 0, dropped: 0 };
     const statusMatched = [];
 
-    for (const item of filtered) {
+    for (let i = 0; i < filtered.length; i++) {
+      const item = filtered[i];
       const id = item._id || (item._id = encodeBookId(item.source, item.relativePath));
       const pStatus = deriveBookPubStatus(item, profile, id);
       const rStatus = deriveBookReadStatus(profile, id);
@@ -982,44 +1180,59 @@ app.get('/api/books', async (req, res) => {
       statusMatched.push({ item, id, pStatus, rStatus });
     }
 
-    // Sort books
+    // Sort books (skip sort when titleSorted/folderBuckets already match order)
     if (sortBy === 'recent') {
-      statusMatched.sort((a, b) => {
-        const ta = profile.progress?.[a.id]?.updatedAt || '';
-        const tb = profile.progress?.[b.id]?.updatedAt || '';
-        if (ta !== tb) return tb.localeCompare(ta);
-        return 0;
-      });
+      const progressMap = profile.progress;
+      if (progressMap && Object.keys(progressMap).length > 0) {
+        statusMatched.sort((a, b) => {
+          const ta = progressMap[a.id]?.updatedAt || '';
+          const tb = progressMap[b.id]?.updatedAt || '';
+          if (ta === tb) return 0;
+          return tb > ta ? 1 : -1;
+        });
+      }
     } else if (sortBy === 'title') {
-      statusMatched.sort((a, b) => a.item.filename.localeCompare(b.item.filename, 'zh-Hant'));
+      if (!usePreSortedLocal) {
+        statusMatched.sort((a, b) => zhHantCollator.compare(a.item.filename, b.item.filename));
+      }
     } else if (sortBy === 'size') {
       statusMatched.sort((a, b) => (b.item.size || 0) - (a.item.size || 0));
     } else if (sortBy === 'mtime') {
-      statusMatched.sort((a, b) => (b.item.mtime || '').localeCompare(a.item.mtime || ''));
+      statusMatched.sort((a, b) => {
+        const ma = a.item.mtime || '';
+        const mb = b.item.mtime || '';
+        if (ma === mb) return 0;
+        return mb > ma ? 1 : -1;
+      });
     }
 
     const totalCount = statusMatched.length;
     const startIndex = (page - 1) * limit;
     const pagedItems = statusMatched.slice(startIndex, startIndex + limit);
 
-    // Convert & lazily stat only the items on the current page (instant response!)
+    // Lazily stat only the items on the current page in parallel (non-blocking I/O)
+    await Promise.all(
+      pagedItems.map(async ({ item }) => {
+        if (item.source === 'local' && !item.size && item.fullPath) {
+          try {
+            const st = await fs.promises.stat(item.fullPath);
+            item.size = st.size;
+            item.mtime = st.mtime.toISOString();
+          } catch (_) {}
+        }
+      })
+    );
+
     const books = pagedItems.map(({ item, id, pStatus, rStatus }) => {
-      if (item.source === 'local' && !item.size && item.fullPath) {
-        try {
-          const st = fs.statSync(item.fullPath);
-          item.size = st.size;
-          item.mtime = st.mtime.toISOString();
-        } catch (_) {}
-      }
       const rawTitle = path.basename(item.filename, path.extname(item.filename));
       return {
         id,
         source: item.source,
         relativePath: item.relativePath,
         filename: item.filename,
-        title: convertText(rawTitle, convertMode),
+        title: convertTextCached(rawTitle, convertMode),
         originalTitle: rawTitle,
-        folder: convertText(item.folder, convertMode),
+        folder: convertTextCached(item.folder, convertMode),
         originalFolder: item.folder,
         format: item.format,
         pubStatus: pStatus,
@@ -1029,11 +1242,22 @@ app.get('/api/books', async (req, res) => {
       };
     });
 
-    const foldersList = buildSortedFoldersList(allFiles, cachedFolderMtimes);
-    const folderCounts = {};
-    for (const entry of foldersList) {
-      folderCounts[entry.folder] = entry.count;
-    }
+    const rawFoldersList = !hasRemoteFiles
+      ? derivedLibraryIndex.foldersListBase
+      : buildSortedFoldersList(allFiles, cachedFolderMtimes);
+    const folderCounts = !hasRemoteFiles
+      ? derivedLibraryIndex.folderCountsBase
+      : (() => {
+          const fc = {};
+          for (let i = 0; i < rawFoldersList.length; i++) {
+            fc[rawFoldersList[i].folder] = rawFoldersList[i].count;
+          }
+          return fc;
+        })();
+    const foldersList = rawFoldersList.map((entry) => ({
+      ...entry,
+      displayFolder: convertTextCached(entry.folder, convertMode)
+    }));
 
     res.json({
       ok: true,
@@ -1279,7 +1503,7 @@ app.get('/api/books/:id/asset/*assetPath', async (req, res) => {
     const assetPath = Array.isArray(rawParam) ? rawParam.join('/') : rawParam || '';
     const headerWebdav = getRequestWebdavConfig(req);
 
-    let { buffer } = await getParsedBook(id, headerWebdav);
+    let { buffer, mtimeKey } = await getParsedBook(id, headerWebdav);
     if (!buffer) {
       // Fallback: if rawBufferCache evicted buffer, re-read directly
       const { source, relativePath } = decodeBookId(id);
@@ -1296,7 +1520,7 @@ app.get('/api/books/:id/asset/*assetPath', async (req, res) => {
 
     const asset = assetPath.startsWith('mobi-img/')
       ? getMobiAsset(buffer, assetPath)
-      : (getZipAsset || getEpubAsset)(buffer, assetPath);
+      : (getZipAsset || getEpubAsset)(buffer, assetPath, mtimeKey);
     if (!asset) {
       return res.status(404).end();
     }
@@ -1352,6 +1576,7 @@ app.post('/api/books/upload', (req, res) => {
       const existingIdx = cachedNovelsIndex.findIndex((x) => x._id === uploadedItem._id);
       if (existingIdx >= 0) cachedNovelsIndex[existingIdx] = uploadedItem;
       else cachedNovelsIndex.unshift(uploadedItem);
+      rebuildLibraryDerivedIndex(cachedNovelsIndex);
       saveDiskIndexCache(cachedNovelsIndex, cachedFolderMtimes);
     } else {
       refreshNovelsIndexInBackground().catch(() => {});
@@ -1581,6 +1806,9 @@ app.post('/api/config', async (req, res) => {
     rawBufferCacheBytes = 0;
     convertedTocCache.clear();
     convertedChapterCache.clear();
+    convertedTitleCache.clear();
+    clearZipCache();
+    clearWebdavListCache();
 
     res.json({
       ok: true,
@@ -1637,7 +1865,7 @@ app.post('/api/webdav/test', async (req, res) => {
       basePath: String(req.body.webdavBasePath || current.webdavBasePath || '/').trim()
     };
 
-    const files = await listWebdavNovels(testCfg, '/', 0, 1);
+    const files = await listWebdavNovels(testCfg, '/', 0, 1, { bypassCache: true });
     res.json({
       ok: true,
       message: `連線成功！在目標資料夾偵測到 ${files.length} 本小說檔案。`,
