@@ -3,3 +3,10 @@ data/*.json
 .DS_Store
 *.log
 .env
+_site/
+smoke-evidence/
+.venv/
+__pycache__/
+*.pyc
+cookies.txt
+allcookie.txt
