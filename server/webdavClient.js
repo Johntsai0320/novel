@@ -1,5 +1,6 @@
 const path = require('path');
 const net = require('net');
+const crypto = require('crypto');
 const cheerio = require('cheerio');
 
 // Only disable TLS certificate verification when explicitly opted in via WEBDAV_ALLOW_INSECURE_TLS=1.
@@ -142,13 +143,29 @@ function getAuthHeaders(username, password, extra = {}) {
   return headers;
 }
 
-/**
- * List files in a WebDAV directory (supports recursive listing up to maxDepth = 4)
- */
-async function listWebdavNovels(config, subPath = '/', currentDepth = 0, maxDepth = 4) {
-  const { url, username, password, basePath = '/' } = config;
-  if (!url) return [];
+const WEBDAV_LIST_CACHE_TTL_MS = 60 * 1000;
+const WEBDAV_MAX_CACHE_ENTRIES = 20;
+const WEBDAV_PROPFIND_CONCURRENCY = 6;
+const webdavListCache = new Map();
+const inFlightWebdavListings = new Map();
 
+function clearWebdavListCache() {
+  webdavListCache.clear();
+  inFlightWebdavListings.clear();
+}
+
+function buildWebdavListCacheKey(config, subPath, currentDepth, maxDepth) {
+  const origin = getWebdavOrigin(config.url) || String(config.url || '');
+  const credHash = crypto
+    .createHash('sha256')
+    .update(`${config.username || ''}:${config.password || ''}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `${origin}|${config.basePath || '/'}|${subPath || '/'}|${currentDepth}|${maxDepth}|${credHash}`;
+}
+
+async function propfindWebdavDir(config, subPath, currentDepth, maxDepth) {
+  const { url, username, password, basePath = '/' } = config;
   const targetDir = path.posix.join('/', basePath || '/', subPath || '/');
   const fullUrl = buildWebdavUrl(url, targetDir, true);
 
@@ -168,7 +185,7 @@ async function listWebdavNovels(config, subPath = '/', currentDepth = 0, maxDept
   const xmlText = await response.text();
   const $ = cheerio.load(xmlText, { xmlMode: true });
 
-  const results = [];
+  const files = [];
   const subDirs = [];
 
   const fullUrlObj = new URL(fullUrl);
@@ -215,7 +232,7 @@ async function listWebdavNovels(config, subPath = '/', currentDepth = 0, maxDept
     const folderCategory =
       subPath === '/' || !subPath ? 'WebDAV 根目錄' : subPath.replace(/^\/+|\/+$/g, '');
 
-    results.push({
+    files.push({
       source: 'webdav',
       relativePath: relFromSub.replace(/^\/+/, ''),
       filename: baseName,
@@ -226,16 +243,93 @@ async function listWebdavNovels(config, subPath = '/', currentDepth = 0, maxDept
     });
   });
 
-  for (const dir of subDirs) {
-    try {
-      const childFiles = await listWebdavNovels(config, dir, currentDepth + 1, maxDepth);
-      results.push(...childFiles);
-    } catch (_) {
-      // Ignore inaccessible subdirectory
+  return { files, subDirs };
+}
+
+/**
+ * List files in a WebDAV directory using TTL caching and a concurrent PROPFIND worker pool (max 6).
+ */
+async function listWebdavNovels(config, subPath = '/', currentDepth = 0, maxDepth = 4, options = {}) {
+  const { url } = config || {};
+  if (!url) return [];
+
+  const bypassCache = Boolean(options && options.bypassCache);
+  const startSubPath = subPath || '/';
+  const cacheKey = buildWebdavListCacheKey(config, startSubPath, currentDepth, maxDepth);
+  const now = Date.now();
+
+  if (!bypassCache) {
+    const cached = webdavListCache.get(cacheKey);
+    if (cached && now - cached.timestamp < WEBDAV_LIST_CACHE_TTL_MS) {
+      return cached.items;
+    }
+    if (inFlightWebdavListings.has(cacheKey)) {
+      return await inFlightWebdavListings.get(cacheKey);
     }
   }
 
-  return results;
+  const taskPromise = (async () => {
+    const queue = [{ subPath: startSubPath, depth: currentDepth }];
+    const results = [];
+    let inFlight = 0;
+    let rootError = null;
+
+    await new Promise((resolve) => {
+      const pump = () => {
+        while (inFlight < WEBDAV_PROPFIND_CONCURRENCY && queue.length > 0) {
+          const item = queue.shift();
+          inFlight++;
+          propfindWebdavDir(config, item.subPath, item.depth, maxDepth)
+            .then(({ files, subDirs }) => {
+              for (let i = 0; i < files.length; i++) results.push(files[i]);
+              for (let i = 0; i < subDirs.length; i++) {
+                queue.push({ subPath: subDirs[i], depth: item.depth + 1 });
+              }
+            })
+            .catch((err) => {
+              if (item.depth === currentDepth && item.subPath === startSubPath) {
+                rootError = err;
+              }
+            })
+            .finally(() => {
+              inFlight--;
+              if (queue.length === 0 && inFlight === 0) {
+                resolve();
+              } else {
+                pump();
+              }
+            });
+        }
+        if (queue.length === 0 && inFlight === 0) {
+          resolve();
+        }
+      };
+      pump();
+    });
+
+    if (rootError) {
+      throw rootError;
+    }
+
+    if (webdavListCache.has(cacheKey)) webdavListCache.delete(cacheKey);
+    webdavListCache.set(cacheKey, { items: results, timestamp: Date.now() });
+    if (webdavListCache.size > WEBDAV_MAX_CACHE_ENTRIES) {
+      const oldestKey = webdavListCache.keys().next().value;
+      webdavListCache.delete(oldestKey);
+    }
+    return results;
+  })();
+
+  if (!bypassCache) {
+    inFlightWebdavListings.set(cacheKey, taskPromise);
+  }
+  try {
+    return await taskPromise;
+  } finally {
+    if (!bypassCache) {
+      inFlightWebdavListings.delete(cacheKey);
+    }
+  }
 }
 
 /**
@@ -301,6 +395,7 @@ module.exports = {
   validateWebdavUrl,
   getWebdavOrigin,
   listWebdavNovels,
+  clearWebdavListCache,
   fetchWebdavFileBuffer,
   saveWebdavSyncJson,
   loadWebdavSyncJson

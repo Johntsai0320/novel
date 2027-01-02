@@ -10,31 +10,99 @@
   'use strict';
 
   // ==========================================================================
-  // 1. OpenCC Simplified <-> Traditional Converter & Boolean Search Compiler
+  // 1. Dynamic Vendor Loaders & Lazy OpenCC Converter / Boolean Search Compiler
   // ==========================================================================
-  let openccS2TWP = null;
-  let openccS2T = null;
-  let openccT2S = null;
+  const vendorLoadPromises = Object.create(null);
 
-  function initOpenCC() {
-    if (window.OpenCC && window.OpenCC.Converter) {
-      try {
-        openccS2TWP = window.OpenCC.Converter({ from: 'cn', to: 'twp' });
-        openccS2T = window.OpenCC.Converter({ from: 'cn', to: 'tw' });
-        openccT2S = window.OpenCC.Converter({ from: 'tw', to: 'cn' });
-      } catch (e) {
-        console.warn('OpenCC init warning:', e);
+  function loadVendorScript(src) {
+    if (vendorLoadPromises[src]) return vendorLoadPromises[src];
+    const p = new Promise((resolve, reject) => {
+      const existing = document.querySelector(`script[data-vendor-src="${src}"]`);
+      if (existing && existing.dataset.loaded === '1') {
+        resolve();
+        return;
       }
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      script.dataset.vendorSrc = src;
+      script.onload = () => {
+        script.dataset.loaded = '1';
+        resolve();
+      };
+      script.onerror = () => {
+        delete vendorLoadPromises[src];
+        script.remove();
+        reject(new Error(`無法載入元件：${src}`));
+      };
+      document.head.appendChild(script);
+    });
+    vendorLoadPromises[src] = p;
+    return p;
+  }
+
+  function ensureOpenCC() {
+    if (window.OpenCC && window.OpenCC.Converter) {
+      return Promise.resolve(window.OpenCC);
     }
+    return loadVendorScript('./vendor/opencc-cn2t.js').then(() => window.OpenCC || null);
+  }
+
+  function ensureJSZip() {
+    if (window.JSZip) {
+      return Promise.resolve(window.JSZip);
+    }
+    return loadVendorScript('./vendor/jszip.min.js').then(() => window.JSZip || null);
+  }
+
+  const openccConverters = {
+    s2twp: undefined,
+    s2t: undefined,
+    t2s: undefined
+  };
+
+  function getOpenCCConverter(mode) {
+    if (!mode || mode === 'none') return null;
+    const key = mode === 's2t' ? 's2t' : mode === 't2s' ? 't2s' : 's2twp';
+    if (!window.OpenCC || !window.OpenCC.Converter) return null;
+    if (openccConverters[key] !== undefined) {
+      return openccConverters[key];
+    }
+    const spec =
+      key === 's2t'
+        ? { from: 'cn', to: 'tw' }
+        : key === 't2s'
+        ? { from: 'tw', to: 'cn' }
+        : { from: 'cn', to: 'twp' };
+    // Avoid exception spam when vendor opencc-cn2t.js lacks `tw -> cn` dictionary
+    const locale = window.OpenCC.Locale;
+    if (
+      locale &&
+      locale.from &&
+      locale.to &&
+      (!locale.from[spec.from] || !locale.to[spec.to])
+    ) {
+      openccConverters[key] = null;
+      return null;
+    }
+    try {
+      openccConverters[key] = window.OpenCC.Converter(spec);
+    } catch (_) {
+      openccConverters[key] = null;
+    }
+    return openccConverters[key];
   }
 
   function convertStr(text, mode) {
     if (!text || typeof text !== 'string') return '';
     const activeMode = mode || state.settings.convertMode || 's2twp';
     if (activeMode === 'none') return text;
-    if (activeMode === 's2t' && openccS2T) return openccS2T(text);
-    if (activeMode === 't2s' && openccT2S) return openccT2S(text);
-    if (openccS2TWP) return openccS2TWP(text);
+    const fn = getOpenCCConverter(activeMode);
+    if (fn) return fn(text);
+    if (activeMode === 's2t') {
+      const fallback = getOpenCCConverter('s2twp');
+      if (fallback) return fallback(text);
+    }
     return text;
   }
 
@@ -147,9 +215,12 @@
     function createTermPredicate(rawTerm) {
       const base = rawTerm.toLowerCase();
       const set = new Set([base]);
-      if (openccS2TWP) set.add(openccS2TWP(base).toLowerCase());
-      if (openccS2T) set.add(openccS2T(base).toLowerCase());
-      if (openccT2S) set.add(openccT2S(base).toLowerCase());
+      const cS2TWP = getOpenCCConverter('s2twp');
+      const cS2T = getOpenCCConverter('s2t');
+      const cT2S = getOpenCCConverter('t2s');
+      if (cS2TWP) set.add(cS2TWP(base).toLowerCase());
+      if (cS2T) set.add(cS2T(base).toLowerCase());
+      if (cT2S) set.add(cT2S(base).toLowerCase());
       const variants = Array.from(set).filter(Boolean);
       return (haystackLower) => {
         for (let v = 0; v < variants.length; v++) {
@@ -1278,6 +1349,7 @@
   }
 
   async function parseEpubClient(arrayBuffer, filename) {
+    await ensureJSZip();
     if (!window.JSZip) throw new Error('JSZip 尚未載入');
     const zip = await window.JSZip.loadAsync(arrayBuffer);
     const parser = new DOMParser();
@@ -2905,6 +2977,7 @@
   }
 
   async function parseCbzClient(arrayBuffer, filename) {
+    await ensureJSZip();
     if (!window.JSZip) throw new Error('JSZip 尚未載入');
     const rawTitle = filename.replace(/\.cbz$/i, '');
     const uint8 = new Uint8Array(arrayBuffer);
@@ -3142,7 +3215,20 @@
     return finalUrl;
   }
 
-  async function listDirectWebdavBooks(subPath = '/', currentDepth = 0, maxDepth = 3, customCfg = null) {
+  const DIRECT_WEBDAV_CACHE_TTL_MS = 60 * 1000;
+  const DIRECT_WEBDAV_CONCURRENCY = 6;
+  const directWebdavListCache = new Map();
+
+  function clearDirectWebdavListCache() {
+    directWebdavListCache.clear();
+  }
+
+  function buildDirectWebdavCacheKey(subPath, currentDepth, maxDepth, customCfg) {
+    const cfg = customCfg || state.webdavConfig || {};
+    return `${cfg.webdavUrl || ''}|${cfg.webdavBasePath || '/'}|${cfg.webdavUsername || ''}|${subPath || '/'}|${currentDepth}|${maxDepth}`;
+  }
+
+  async function propfindDirectWebdavDir(subPath, currentDepth, maxDepth, customCfg) {
     const url = buildDirectWebdavUrl(subPath, true, customCfg);
     const res = await fetch(url, {
       method: 'PROPFIND',
@@ -3160,7 +3246,7 @@
     const xmlText = await res.text();
     const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
     const responses = Array.from(doc.querySelectorAll('response, *|response'));
-    let books = [];
+    const books = [];
     const subDirs = [];
 
     const reqUrlObj = new URL(url);
@@ -3231,13 +3317,63 @@
       });
     });
 
-    for (const dir of subDirs) {
-      try {
-        const childBooks = await listDirectWebdavBooks(dir, currentDepth + 1, maxDepth, customCfg);
-        books = books.concat(childBooks);
-      } catch (_) {}
+    return { books, subDirs };
+  }
+
+  async function listDirectWebdavBooks(subPath = '/', currentDepth = 0, maxDepth = 3, customCfg = null, options = {}) {
+    const bypassCache = Boolean(options && options.bypassCache);
+    const startSubPath = subPath || '/';
+    const cacheKey = buildDirectWebdavCacheKey(startSubPath, currentDepth, maxDepth, customCfg);
+    if (!bypassCache) {
+      const cached = directWebdavListCache.get(cacheKey);
+      if (cached && Date.now() - cached.timestamp < DIRECT_WEBDAV_CACHE_TTL_MS) {
+        return cached.books;
+      }
     }
 
+    const queue = [{ subPath: startSubPath, depth: currentDepth }];
+    const books = [];
+    let inFlight = 0;
+    let rootError = null;
+
+    await new Promise((resolve) => {
+      const pump = () => {
+        while (inFlight < DIRECT_WEBDAV_CONCURRENCY && queue.length > 0) {
+          const item = queue.shift();
+          inFlight++;
+          propfindDirectWebdavDir(item.subPath, item.depth, maxDepth, customCfg)
+            .then(({ books: dirBooks, subDirs }) => {
+              for (let i = 0; i < dirBooks.length; i++) books.push(dirBooks[i]);
+              for (let i = 0; i < subDirs.length; i++) {
+                queue.push({ subPath: subDirs[i], depth: item.depth + 1 });
+              }
+            })
+            .catch((err) => {
+              if (item.depth === currentDepth && item.subPath === startSubPath) {
+                rootError = err;
+              }
+            })
+            .finally(() => {
+              inFlight--;
+              if (queue.length === 0 && inFlight === 0) {
+                resolve();
+              } else {
+                pump();
+              }
+            });
+        }
+        if (queue.length === 0 && inFlight === 0) resolve();
+      };
+      pump();
+    });
+
+    if (rootError) throw rootError;
+
+    directWebdavListCache.set(cacheKey, { books, timestamp: Date.now() });
+    if (directWebdavListCache.size > 16) {
+      const oldestKey = directWebdavListCache.keys().next().value;
+      directWebdavListCache.delete(oldestKey);
+    }
     return books;
   }
 
@@ -3583,12 +3719,15 @@
     return true;
   }
 
-  async function loadLibrary(page = state.currentPage, skipBackfillRefresh = false) {
+  let hasBootConfigSynced = false;
+
+  async function loadLibrary(page = state.currentPage, skipBackfillRefresh = false, options = {}) {
     state.currentPage = page;
     const connDot = document.getElementById('conn-dot');
     const connText = document.getElementById('conn-status-text');
 
     if (state.offlineOnly) {
+      await ensureOpenCC().catch(() => {});
       await refreshOfflineCatalog();
       const offlineList = getOfflineBooksList();
       state.books = offlineList;
@@ -3608,8 +3747,9 @@
     let nasLoaded = false;
     let syncResult = null;
     try {
+      const activeConvertMode = state.settings.convertMode || 's2twp';
       const queryParams = new URLSearchParams({
-        convert: state.settings.convertMode,
+        convert: activeConvertMode,
         syncKey: state.syncKey || 'default',
         page: String(state.currentPage),
         limit: String(state.pageSize),
@@ -3624,12 +3764,13 @@
       const fetchBooksDirect = () =>
         apiFetch(`/api/books?${queryParams.toString()}`, { timeoutMs: 25000 });
 
-      const cfgPromise = skipBackfillRefresh
-        ? Promise.resolve(null)
-        : apiFetch('/api/config', { timeoutMs: 6500 }).catch(() => null);
-      const syncPromise = skipBackfillRefresh
-        ? Promise.resolve({ synced: false, pushedLocal: false })
-        : pullCloudSync(true, { skipRender: true });
+      const shouldSyncMeta = Boolean(!skipBackfillRefresh && (options.syncMeta || !hasBootConfigSynced));
+      const cfgPromise = shouldSyncMeta
+        ? apiFetch('/api/config', { timeoutMs: 6500 }).catch(() => null)
+        : Promise.resolve(null);
+      const syncPromise = shouldSyncMeta
+        ? pullCloudSync(true, { skipRender: true })
+        : Promise.resolve({ synced: false, pushedLocal: false });
 
       let booksRes = null;
       try {
@@ -3659,15 +3800,24 @@
       }
 
       if (booksRes && booksRes.ok) {
+        if (shouldSyncMeta) hasBootConfigSynced = true;
         state.serverAvailable = true;
         state.connectionMode = 'nas-server';
-        state.books = booksRes.books || [];
+        state.books = (booksRes.books || []).map((b) => ({
+          ...b,
+          _serverConvertMode: activeConvertMode
+        }));
         state.totalBooksCount = booksRes.total || 0;
         state.totalPages = booksRes.totalPages || 1;
         state.statusCounts = booksRes.statusCounts || null;
 
         if (Array.isArray(booksRes.foldersList)) {
-          applyFolderEntriesToState(booksRes.foldersList);
+          applyFolderEntriesToState(
+            booksRes.foldersList.map((entry) => ({
+              ...entry,
+              _serverConvertMode: activeConvertMode
+            }))
+          );
         } else {
           state.folderCountsMap = booksRes.folders || {};
           state.folderEntries = Object.entries(state.folderCountsMap).map(([folder, count]) => ({
@@ -3715,6 +3865,7 @@
     // 2. Direct Browser WebDAV Mode (when hosted on GitHub Pages without backend)
     if (state.webdavConfig?.enableWebdav && state.webdavConfig?.webdavUrl) {
       try {
+        await ensureOpenCC().catch(() => {});
         const directBooks = await listDirectWebdavBooks();
         state.connectionMode = 'webdav-direct';
         state.books = directBooks;
@@ -3731,6 +3882,7 @@
 
     // 2b. Offline IndexedDB Library Mode (works with Wi-Fi / Tailscale turned off!)
     if (state.offlineMetaMap.size > 0) {
+      await ensureOpenCC().catch(() => {});
       const offlineList = getOfflineBooksList();
       state.connectionMode = 'offline-db';
       state.books = offlineList;
@@ -3746,6 +3898,7 @@
 
     // 3. Fallback: Static GitHub Pages Demo Mode (loads ./demo-books.json)
     try {
+      await ensureOpenCC().catch(() => {});
       const res = await fetch('./demo-books.json');
       if (res.ok) {
         const demoBooks = await res.json();
@@ -4105,8 +4258,12 @@
 
     const topFolders = rawEntries.slice(0, 15);
 
-    topFolders.forEach(({ folder, count, lastModified }) => {
-      const displayFolder = convertStr(folder);
+    topFolders.forEach(({ folder, displayFolder: serverDisplayFolder, count, lastModified, _serverConvertMode }) => {
+      const activeMode = state.settings.convertMode || 's2twp';
+      const displayFolder =
+        serverDisplayFolder && _serverConvertMode === activeMode
+          ? serverDisplayFolder
+          : convertStr(folder);
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `folder-tab ${state.selectedFolder === folder ? 'active' : ''}`;
@@ -4142,9 +4299,139 @@
     indicator.textContent = `第 ${state.currentPage} / ${state.totalPages} 頁 (共 ${state.totalBooksCount.toLocaleString()} 本)`;
   }
 
+  let booksGridDelegated = false;
+  const displayedBooksMap = new Map();
+
+  function updateBookCardSelectionUI(card, isSelected) {
+    if (!card) return;
+    card.classList.toggle('selected', isSelected);
+    const badge = card.querySelector('.book-select-badge');
+    if (badge) badge.textContent = isSelected ? '✓' : '';
+    const action = card.querySelector('.book-read-action');
+    if (action) {
+      action.textContent = state.selectionMode
+        ? isSelected
+          ? '已選取'
+          : '點擊選取'
+        : card.dataset.actionLabel || '開始閱讀 →';
+    }
+  }
+
+  function bindBooksGridDelegation(grid) {
+    if (booksGridDelegated || !grid) return;
+    booksGridDelegated = true;
+
+    let longPressTimer = null;
+    let longPressTriggered = false;
+    let startX = 0;
+    let startY = 0;
+    let lastPrewarmBookId = '';
+
+    const cancelLongPress = () => {
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+    };
+
+    grid.addEventListener('pointerdown', (e) => {
+      const card = e.target.closest('.book-card[data-book-id]');
+      if (!card || e.target.closest('.book-tag-btn, .book-download-btn')) return;
+      if (state.selectionMode) return;
+      const bookId = card.dataset.bookId;
+      longPressTriggered = false;
+      startX = e.clientX;
+      startY = e.clientY;
+      cancelLongPress();
+      longPressTimer = setTimeout(() => {
+        longPressTriggered = true;
+        state.selectedBookIds.add(bookId);
+        toggleSelectionMode(true);
+        showToast('☑️ 已進入選取模式，可繼續點選其他書籍批次標記狀態或批次存離線');
+      }, 520);
+    });
+
+    grid.addEventListener('pointermove', (e) => {
+      if (!longPressTimer) return;
+      if (Math.abs(e.clientX - startX) > 10 || Math.abs(e.clientY - startY) > 10) {
+        cancelLongPress();
+      }
+    });
+    grid.addEventListener('pointerup', cancelLongPress);
+    grid.addEventListener('pointercancel', cancelLongPress);
+
+    grid.addEventListener(
+      'pointerover',
+      (e) => {
+        const card = e.target.closest('.book-card[data-book-id]');
+        if (!card) return;
+        const bookId = card.dataset.bookId;
+        if (bookId === lastPrewarmBookId) return;
+        lastPrewarmBookId = bookId;
+        const prog = state.progress[bookId];
+        scheduleBookPrefetch(bookId, prog ? prog.chapterIndex || 0 : 0);
+      },
+      { passive: true }
+    );
+
+    grid.addEventListener(
+      'touchstart',
+      (e) => {
+        const card = e.target.closest('.book-card[data-book-id]');
+        if (!card) return;
+        const bookId = card.dataset.bookId;
+        const prog = state.progress[bookId];
+        scheduleBookPrefetch(bookId, prog ? prog.chapterIndex || 0 : 0);
+      },
+      { passive: true }
+    );
+
+    grid.addEventListener('click', (e) => {
+      const card = e.target.closest('.book-card[data-book-id]');
+      if (!card) return;
+      const bookId = card.dataset.bookId;
+      const book = displayedBooksMap.get(bookId);
+      if (!book) return;
+
+      if (e.target.closest('.book-tag-btn')) {
+        e.stopPropagation();
+        openBookStatusModal(book);
+        return;
+      }
+      if (e.target.closest('.book-download-btn')) {
+        e.stopPropagation();
+        openDownloadBookModal(book);
+        return;
+      }
+      if (longPressTriggered) {
+        longPressTriggered = false;
+        return;
+      }
+      if (state.selectionMode) {
+        let nowSelected = false;
+        if (state.selectedBookIds.has(bookId)) {
+          state.selectedBookIds.delete(bookId);
+        } else {
+          state.selectedBookIds.add(bookId);
+          nowSelected = true;
+        }
+        updateBookCardSelectionUI(card, nowSelected);
+        renderBatchStatusBar();
+        return;
+      }
+      const prog = state.progress[bookId];
+      const startChapter = prog ? prog.chapterIndex || 0 : 0;
+      const startScroll = prog ? prog.scrollPercent || 0 : 0;
+      openBookReader(bookId, startChapter, startScroll);
+    });
+  }
+
   function renderBooksGrid() {
     const grid = document.getElementById('books-grid');
+    if (!grid) return;
+    bindBooksGridDelegation(grid);
     grid.innerHTML = '';
+    displayedBooksMap.clear();
 
     let displayBooks = state.books || [];
 
@@ -4194,13 +4481,24 @@
     }
 
     const frag = document.createDocumentFragment();
+    const activeConvertMode = state.settings.convertMode || 's2twp';
     displayBooks.forEach((book) => {
+      displayedBooksMap.set(book.id, book);
       const prog = state.progress[book.id];
       const toneClass = getCoverToneClass(book.id);
       const pubStatus = deriveBookPubStatusClient(book);
       const readStatus = deriveBookReadStatusClient(book);
       const isSelected = state.selectedBookIds.has(book.id);
       const isOfflineCached = state.offlineBookIds && state.offlineBookIds.has(book.id);
+
+      const displayTitle =
+        book._serverConvertMode === activeConvertMode
+          ? book.title
+          : convertStr(book.originalTitle || book.title);
+      const displayFolder =
+        book._serverConvertMode === activeConvertMode
+          ? book.folder
+          : convertStr(book.originalFolder || book.folder);
 
       let statusHtml = '尚未開始閱讀';
       let actionLabel = '開始閱讀 →';
@@ -4234,16 +4532,17 @@
         isSelected ? ' selected' : ''
       }`;
       card.dataset.bookId = book.id;
+      card.dataset.actionLabel = actionLabel;
       card.innerHTML = `
         <span class="book-select-badge" aria-hidden="true">${isSelected ? '✓' : ''}</span>
         <div class="book-card-top">
           <div class="book-cover ${toneClass}">
-            <div class="book-cover-title">${escapeHtml(book.title)}</div>
+            <div class="book-cover-title">${escapeHtml(displayTitle)}</div>
             <span class="book-format-badge">${escapeHtml(book.format)}</span>
           </div>
           <div class="book-meta">
-            <span class="book-folder-tag">📁 ${escapeHtml(book.folder)}</span>
-            <h3 class="book-title">${escapeHtml(book.title)}</h3>
+            <span class="book-folder-tag">📁 ${escapeHtml(displayFolder)}</span>
+            <h3 class="book-title">${escapeHtml(displayTitle)}</h3>
             <div class="book-details-line">
               ${formatBytes(book.size)} · ${book.source.includes('webdav') ? 'WebDAV 遠端' : isOfflineCached ? '本機已離線' : 'NAS 書庫'}
             </div>
@@ -4261,83 +4560,6 @@
           <span class="book-read-action">${state.selectionMode ? (isSelected ? '已選取' : '點擊選取') : actionLabel}</span>
         </div>
       `;
-
-      const tagBtn = card.querySelector('.book-tag-btn');
-      if (tagBtn) {
-        tagBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          openBookStatusModal(book);
-        });
-      }
-
-      const dlBtn = card.querySelector('.book-download-btn');
-      if (dlBtn) {
-        dlBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          openDownloadBookModal(book);
-        });
-      }
-
-      // Long-press (520ms) to enter selection mode cleanly on touch / mouse / stylus
-      let longPressTimer = null;
-      let longPressTriggered = false;
-      let startX = 0;
-      let startY = 0;
-
-      const cancelLongPress = () => {
-        if (longPressTimer) {
-          clearTimeout(longPressTimer);
-          longPressTimer = null;
-        }
-      };
-
-      card.addEventListener('pointerdown', (e) => {
-        if (e.target.closest('.book-tag-btn, .book-download-btn')) return;
-        if (state.selectionMode) return;
-        longPressTriggered = false;
-        startX = e.clientX;
-        startY = e.clientY;
-        longPressTimer = setTimeout(() => {
-          longPressTriggered = true;
-          state.selectedBookIds.add(book.id);
-          toggleSelectionMode(true);
-          showToast('☑️ 已進入選取模式，可繼續點選其他書籍批次標記狀態或批次存離線');
-        }, 520);
-      });
-
-      card.addEventListener('pointermove', (e) => {
-        if (!longPressTimer) return;
-        if (Math.abs(e.clientX - startX) > 10 || Math.abs(e.clientY - startY) > 10) {
-          cancelLongPress();
-        }
-      });
-      card.addEventListener('pointerup', cancelLongPress);
-      card.addEventListener('pointercancel', cancelLongPress);
-
-      const prewarmCard = () => scheduleBookPrefetch(book.id, prog ? prog.chapterIndex || 0 : 0);
-      card.addEventListener('pointerenter', prewarmCard, { passive: true });
-      card.addEventListener('touchstart', prewarmCard, { passive: true });
-
-      card.addEventListener('click', (e) => {
-        if (e.target.closest('.book-tag-btn, .book-download-btn')) return;
-        if (longPressTriggered) {
-          longPressTriggered = false;
-          return;
-        }
-        if (state.selectionMode) {
-          if (state.selectedBookIds.has(book.id)) {
-            state.selectedBookIds.delete(book.id);
-          } else {
-            state.selectedBookIds.add(book.id);
-          }
-          renderBatchStatusBar();
-          renderBooksGrid();
-          return;
-        }
-        const startChapter = prog ? prog.chapterIndex || 0 : 0;
-        const startScroll = prog ? prog.scrollPercent || 0 : 0;
-        openBookReader(book.id, startChapter, startScroll);
-      });
 
       frag.appendChild(card);
     });
@@ -4405,6 +4627,7 @@
     try {
       // 0. Check local IndexedDB offline cache first (zero Wi-Fi / Tailscale battery drain!)
       if (!state.inMemoryBooks.has(bookId) && state.offlineBookIds && state.offlineBookIds.has(bookId)) {
+        await ensureOpenCC().catch(() => {});
         const offlineRec = await getOfflineBookRecord(bookId);
         if (offlineRec && offlineRec.buffer) {
           document.getElementById('chapter-body').innerHTML = '<p>💾 正在從閱讀器本機離線快取開啟（免連線省電模式）...</p>';
@@ -4420,6 +4643,7 @@
 
       // 1. Load TOC + initial chapter (instant cache hit OR single-round-trip /open)
       if (state.inMemoryBooks.has(bookId)) {
+        await ensureOpenCC().catch(() => {});
         const memBook = state.inMemoryBooks.get(bookId);
         state.currentBook = {
           ...memBook,
@@ -4450,9 +4674,11 @@
                 `/api/books/${encodeURIComponent(bookId)}/open?chapter=${chapterIndex}&convert=${encodeURIComponent(convertMode)}`
               );
               if (openRes && openRes.ok && openRes.book) {
+                openRes.book._serverConvertMode = convertMode;
                 state.currentBook = openRes.book;
                 setLruCache(state.bookTocCache, tocCacheKey, openRes.book, 24);
                 if (openRes.chapter) {
+                  openRes.chapter._serverConvertMode = convertMode;
                   setLruCache(
                     state.chapterCache,
                     `${bookId}:${openRes.chapter.index}:${convertMode}`,
@@ -4465,12 +4691,14 @@
               const tocRes = await apiFetch(
                 `/api/books/${encodeURIComponent(bookId)}/toc?convert=${encodeURIComponent(convertMode)}`
               );
+              tocRes.book._serverConvertMode = convertMode;
               state.currentBook = tocRes.book;
               setLruCache(state.bookTocCache, tocCacheKey, tocRes.book, 24);
             }
           }
         }
       } else if (bookId.startsWith('webdav_direct_')) {
+        await ensureOpenCC().catch(() => {});
         const bookMeta = state.books.find((b) => b.id === bookId);
         if (!bookMeta) throw new Error('找不到 WebDAV 書籍項目');
         const fileUrl = buildDirectWebdavUrl(bookMeta.relativePath);
@@ -4505,13 +4733,17 @@
       }
       applyReaderSettingsToDOM();
 
-      document.getElementById('reader-book-title').textContent = convertStr(
-        state.currentBook.originalTitle || state.currentBook.title
-      );
+      document.getElementById('reader-book-title').textContent =
+        state.currentBook._serverConvertMode === convertMode
+          ? state.currentBook.title
+          : convertStr(state.currentBook.originalTitle || state.currentBook.title);
 
+      markDrawerTocDirty();
       await loadAndRenderChapter(chapterIndex, targetScrollPercent);
       requestAnimationFrame(() => {
-        renderDrawerToc();
+        if (isTocDrawerVisible()) {
+          renderDrawerToc();
+        }
         renderDrawerBookmarks();
       });
     } catch (err) {
@@ -5172,7 +5404,10 @@
       let currentPage = 1;
       let displayPageLabel = '1';
       if (mode === 'scroll') {
-        currentPage = computeComicScrollPageIndex(getVisibleComicPageRects(), 40);
+        currentPage =
+          state.comicPageObserverActive && state.comicVisiblePageIndex > 0
+            ? Math.min(totalPages, state.comicVisiblePageIndex)
+            : computeComicScrollPageIndex(getVisibleComicPageRects(), 40);
         displayPageLabel = `${currentPage}`;
       } else {
         currentPage = Math.min(totalPages, Math.max(1, (state.comicCurrentPage || 0) + 1));
@@ -5535,6 +5770,10 @@
   function getChapterTitleByIndex(chIdx) {
     const ch = state.currentBook?.chapters?.[chIdx];
     if (!ch) return '';
+    const activeMode = state.settings.convertMode || 's2twp';
+    if (state.currentBook._serverConvertMode === activeMode) {
+      return ch.title || '';
+    }
     return convertStr(ch.originalTitle || ch.title || '');
   }
 
@@ -5595,7 +5834,146 @@
     });
   }
 
+  const inFlightCbzDecodes = new Map();
+  let comicPageObserver = null;
+  let comicVisiblePagesSet = new Set();
+
+  function disconnectComicPageObserver() {
+    if (comicPageObserver) {
+      comicPageObserver.disconnect();
+      comicPageObserver = null;
+    }
+    comicVisiblePagesSet.clear();
+    state.comicPageObserverActive = false;
+    state.comicVisiblePageIndex = 0;
+  }
+
+  function decodeOfflineCbzEntry(memBook, block, targetKey) {
+    if (!memBook || !memBook.cbzZip || !block || !block.zipEntryPath) {
+      return Promise.resolve('');
+    }
+    const entryPath = block.zipEntryPath;
+    if (state.comicBlobChapterKey !== targetKey) {
+      return Promise.resolve('');
+    }
+    const cached = state.comicResolvedChapterUrls.get(entryPath);
+    if (cached) return Promise.resolve(cached);
+
+    const inflightKey = `${targetKey}::${entryPath}`;
+    if (inFlightCbzDecodes.has(inflightKey)) {
+      return inFlightCbzDecodes.get(inflightKey);
+    }
+
+    const task = (async () => {
+      const zipFile = memBook.cbzZip.file(entryPath);
+      if (!zipFile) return '';
+      const bytes = await zipFile.async('uint8array');
+      if (state.comicBlobChapterKey !== targetKey) return '';
+      const mime = getComicMimeTypeClient(block.entryPath || entryPath);
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      state.comicBlobUrls.push(blobUrl);
+      state.comicResolvedChapterUrls.set(entryPath, blobUrl);
+      const liveImgs = document.querySelectorAll(
+        `#chapter-body img.comic-page-img[data-zip-entry-path="${CSS.escape(entryPath)}"]`
+      );
+      liveImgs.forEach((imgEl) => {
+        if (!imgEl.getAttribute('src')) imgEl.src = blobUrl;
+      });
+      return blobUrl;
+    })()
+      .catch(() => '')
+      .finally(() => {
+        inFlightCbzDecodes.delete(inflightKey);
+      });
+
+    inFlightCbzDecodes.set(inflightKey, task);
+    return task;
+  }
+
+  function scheduleOfflineCbzBackgroundDecode(memBook, pages, initPage, targetKey, renderSeq) {
+    if (!memBook || !memBook.cbzZip || !Array.isArray(pages) || pages.length <= 1) return;
+    const order = [];
+    for (let dist = 1; dist < pages.length; dist++) {
+      if (initPage + dist < pages.length) order.push(initPage + dist);
+      if (initPage - dist >= 0) order.push(initPage - dist);
+    }
+
+    let cursor = 0;
+    const BATCH_SIZE = 3;
+    const runNextBatch = () => {
+      if (renderSeq !== chapterRenderSeq || state.comicBlobChapterKey !== targetKey) return;
+      const batch = [];
+      while (batch.length < BATCH_SIZE && cursor < order.length) {
+        const p = pages[order[cursor++]];
+        if (p && p.zipEntryPath && !state.comicResolvedChapterUrls.has(p.zipEntryPath)) {
+          batch.push(p);
+        }
+      }
+      if (batch.length === 0) return;
+      Promise.all(
+        batch.map(async (p) => {
+          const url = await decodeOfflineCbzEntry(memBook, p, targetKey);
+          if (url && state.comicBlobChapterKey === targetKey) p.src = url;
+        })
+      ).finally(() => {
+        if (cursor < order.length && renderSeq === chapterRenderSeq && state.comicBlobChapterKey === targetKey) {
+          if (typeof requestIdleCallback === 'function') {
+            requestIdleCallback(runNextBatch, { timeout: 250 });
+          } else {
+            setTimeout(runNextBatch, 24);
+          }
+        }
+      });
+    };
+    setTimeout(runNextBatch, 30);
+  }
+
+  function attachComicPageObserver(scrollContainer, pages) {
+    disconnectComicPageObserver();
+    if (typeof IntersectionObserver !== 'function' || !scrollContainer) return;
+
+    state.comicPageObserverActive = true;
+    state.comicVisiblePageIndex = (state.comicCurrentPage || 0) + 1;
+
+    comicPageObserver = new IntersectionObserver(
+      (entries) => {
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          const pIdx = parseInt(entry.target.dataset.pageIndex, 10);
+          if (isNaN(pIdx)) continue;
+          if (entry.isIntersecting) {
+            comicVisiblePagesSet.add(pIdx);
+            const pObj = pages[pIdx];
+            if (pObj && !pObj.src && pObj._memBook && pObj.zipEntryPath) {
+              decodeOfflineCbzEntry(pObj._memBook, pObj, pObj._chapterKey).then((blobUrl) => {
+                if (blobUrl && state.comicBlobChapterKey === pObj._chapterKey) {
+                  pObj.src = blobUrl;
+                }
+              });
+            }
+          } else {
+            comicVisiblePagesSet.delete(pIdx);
+          }
+        }
+        if (comicVisiblePagesSet.size > 0) {
+          let minIdx = Infinity;
+          comicVisiblePagesSet.forEach((v) => {
+            if (v < minIdx) minIdx = v;
+          });
+          if (minIdx !== Infinity) {
+            state.comicVisiblePageIndex = minIdx + 1;
+          }
+        }
+      },
+      { root: null, rootMargin: '600px 0px', threshold: 0.01 }
+    );
+
+    const wraps = scrollContainer.querySelectorAll('.comic-page-wrapper');
+    wraps.forEach((w) => comicPageObserver.observe(w));
+  }
+
   function renderComicStage(options = {}) {
+    disconnectComicPageObserver();
     const startAtEnd = Boolean(options && options.startAtEnd);
     const bodyEl = document.getElementById('chapter-body');
     if (!bodyEl) return;
@@ -5686,12 +6064,26 @@
 
       const img = document.createElement('img');
       img.className = 'comic-page-img';
-      img.src = pageObj.src;
       img.alt = pageObj.alt || `第 ${pageObj.pageNumber} 頁`;
       img.loading = eager ? 'eager' : 'lazy';
       img.decoding = 'async';
       img.draggable = false;
       img.addEventListener('load', scheduleComicSvgRefresh);
+
+      const isOfflineZip = Boolean(pageObj._memBook && pageObj.zipEntryPath);
+      if (pageObj.zipEntryPath) {
+        img.dataset.zipEntryPath = pageObj.zipEntryPath;
+      }
+      if (pageObj.src) {
+        img.src = pageObj.src;
+      } else if (isOfflineZip && mode !== 'scroll') {
+        decodeOfflineCbzEntry(pageObj._memBook, pageObj, pageObj._chapterKey).then((blobUrl) => {
+          if (blobUrl && state.comicBlobChapterKey === pageObj._chapterKey) {
+            pageObj.src = blobUrl;
+            img.src = blobUrl;
+          }
+        });
+      }
 
       const badge = document.createElement('span');
       badge.className = 'comic-page-badge';
@@ -5712,6 +6104,7 @@
         scrollContainer.appendChild(buildPageEl(p, isEager));
       });
       bodyEl.appendChild(scrollContainer);
+      attachComicPageObserver(scrollContainer, pages);
       return;
     }
 
@@ -5863,6 +6256,7 @@
     )
       .then((res) => {
         if (res && res.chapter) {
+          res.chapter._serverConvertMode = mode;
           setLruCache(state.chapterCache, key, res.chapter, 64);
         }
       })
@@ -5910,6 +6304,7 @@
           if (renderSeq !== chapterRenderSeq || !state.currentBook || state.currentBook.id !== bookId) return;
           chapterData = res.chapter;
           if (chapterData) {
+            chapterData._serverConvertMode = convertMode;
             setLruCache(state.chapterCache, chCacheKey, chapterData, 64);
           }
         }
@@ -5939,9 +6334,15 @@
     state.currentChapter = chapterData;
     const isComic = isComicBookActive();
 
-    // Render Chapter UI
-    const displayBookTitle = convertStr(state.currentBook.originalTitle || state.currentBook.title);
-    const displayChTitle = convertStr(chapterData.originalTitle || chapterData.title);
+    // Reuse server-converted titles directly when convertMode matches
+    const displayBookTitle =
+      state.currentBook._serverConvertMode === convertMode
+        ? state.currentBook.title
+        : convertStr(state.currentBook.originalTitle || state.currentBook.title);
+    const displayChTitle =
+      chapterData._serverConvertMode === convertMode
+        ? chapterData.title
+        : convertStr(chapterData.originalTitle || chapterData.title);
 
     document.getElementById('reader-book-title').textContent = displayBookTitle;
     document.getElementById('reader-chapter-subtitle').textContent = displayChTitle;
@@ -5960,38 +6361,43 @@
     const pdfMode = state.pdfViewMode || 'reflow';
 
     if (!isComic) {
+      disconnectComicPageObserver();
       revokeComicBlobUrls();
       state.currentComicPages = [];
     }
 
-    // 0. CBZ Comic Rendering
+    // 0. CBZ Comic Rendering (decode active page(s) first, then lazy-decode others in background)
     if (isComic) {
       const memBook = state.inMemoryBooks.get(bookId);
       const imageBlocks = (chapterData.blocks || []).filter((b) => b.type === 'image');
+      const isOfflineZip = Boolean(memBook && memBook.cbzZip && imageBlocks.length > 0);
+      const targetKey = `${bookId}:${clampedIndex}`;
 
-      if (memBook && memBook.cbzZip && imageBlocks.length > 0) {
-        const targetKey = `${bookId}:${clampedIndex}`;
+      const maxIdx = Math.max(0, imageBlocks.length - 1);
+      let initPage =
+        targetScrollPercent > 0 ? Math.round((targetScrollPercent / 100) * maxIdx) : 0;
+      initPage = Math.max(0, Math.min(maxIdx, initPage));
+      if (state.settings.comicMode === 'double') {
+        initPage = initPage - (initPage % 2);
+      }
+
+      if (isOfflineZip) {
         if (state.comicBlobChapterKey !== targetKey) {
           revokeComicBlobUrls();
           state.comicBlobChapterKey = targetKey;
-          const entriesToExtract = imageBlocks.filter((b) => b.zipEntryPath);
-          const BATCH_SIZE = 6;
-          for (let i = 0; i < entriesToExtract.length; i += BATCH_SIZE) {
-            const batch = entriesToExtract.slice(i, i + BATCH_SIZE);
-            await Promise.all(
-              batch.map(async (b) => {
-                if (state.comicResolvedChapterUrls.has(b.zipEntryPath)) return;
-                const zipFile = memBook.cbzZip.file(b.zipEntryPath);
-                if (!zipFile) return;
-                const bytes = await zipFile.async('uint8array');
-                const mime = getComicMimeTypeClient(b.entryPath || b.zipEntryPath);
-                const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
-                state.comicBlobUrls.push(blobUrl);
-                state.comicResolvedChapterUrls.set(b.zipEntryPath, blobUrl);
-              })
-            );
-          }
         }
+        const priorityIndices = [];
+        priorityIndices.push(initPage);
+        if (state.settings.comicMode === 'double' && initPage + 1 < imageBlocks.length) {
+          priorityIndices.push(initPage + 1);
+        }
+        await Promise.all(
+          priorityIndices.map((idx) => {
+            const b = imageBlocks[idx];
+            return b && b.zipEntryPath ? decodeOfflineCbzEntry(memBook, b, targetKey) : null;
+          })
+        );
+        if (renderSeq !== chapterRenderSeq) return;
       }
 
       const resolvedPages = imageBlocks
@@ -6003,26 +6409,27 @@
             : b.src || '';
           return {
             src: url,
+            zipEntryPath: b.zipEntryPath || '',
+            entryPath: b.entryPath || '',
+            _memBook: isOfflineZip ? memBook : null,
+            _chapterKey: targetKey,
             alt: b.alt || `第 ${idx + 1} 頁`,
             pageNumber: idx + 1,
             globalPageNumber: b.globalPageNumber || idx + 1
           };
         })
-        .filter((p) => Boolean(p.src));
+        .filter((p) => Boolean(p.src || p.zipEntryPath));
 
       state.currentComicPages = resolvedPages;
       document.getElementById('chapter-wordcount-badge').textContent = `${resolvedPages.length} 頁`;
 
       if (resolvedPages.length > 0) {
-        const maxIdx = Math.max(0, resolvedPages.length - 1);
-        let initPage =
-          targetScrollPercent > 0 ? Math.round((targetScrollPercent / 100) * maxIdx) : 0;
-        initPage = Math.max(0, Math.min(maxIdx, initPage));
-        if (state.settings.comicMode === 'double') {
-          initPage = initPage - (initPage % 2);
-        }
-        state.comicCurrentPage = initPage;
+        const clampedInit = Math.max(0, Math.min(resolvedPages.length - 1, initPage));
+        state.comicCurrentPage = clampedInit;
         renderComicStage({ startAtEnd: targetScrollPercent >= 95 });
+        if (isOfflineZip) {
+          scheduleOfflineCbzBackgroundDecode(memBook, resolvedPages, clampedInit, targetKey, renderSeq);
+        }
       } else {
         const notice = document.createElement('div');
         notice.style.cssText =
@@ -6155,9 +6562,10 @@
       });
       bodyEl.appendChild(frag);
     } else {
-      // 4. Smart Reflow Mode (skip heavy PDF reflow regexes for plain TXT/MOBI chapters)
+      // 4. Smart Reflow Mode (skip client reflow when server already reflowed PDF or for plain TXT/MOBI)
       const rawText = chapterData.content || '';
-      const paragraphs = isPdf
+      const needsClientReflow = isPdf && !state.currentBook.pdfReflowed;
+      const paragraphs = needsClientReflow
         ? (() => {
             const reflowedResult = reflowPdfTextClient(rawText, {
               stripHeadersFooters: true,
@@ -6399,7 +6807,10 @@
   function updateScrollRibbon() {
     const pct = calculateCurrentScrollPercent();
     const fill = document.getElementById('reader-ribbon-fill');
-    if (fill) fill.style.width = `${pct}%`;
+    if (fill) {
+      const ratio = Math.max(0, Math.min(1, pct / 100));
+      fill.style.transform = `scaleX(${ratio})`;
+    }
     updateReaderPageIndicator();
     if (document.getElementById('jump-page-popover')?.classList.contains('open')) {
       syncJumpPagePopoverUI();
@@ -7268,6 +7679,12 @@
     const chIdx = state.currentChapter.index;
     const strokes = bookAnnot.strokes[chIdx] || [];
 
+    if (strokes.length === 0) {
+      if (svgEl.firstChild) svgEl.innerHTML = '';
+      lastObservedStageKey = '';
+      return;
+    }
+
     svgEl.innerHTML = '';
     const rect = stageEl.getBoundingClientRect();
     const stageWidth = Math.max(
@@ -7280,8 +7697,6 @@
     );
     svgEl.setAttribute('viewBox', `0 0 ${stageWidth} ${stageHeight}`);
     lastObservedStageKey = `${stageWidth}x${stageHeight}:${getCurrentStrokeWritingMode()}`;
-
-    if (strokes.length === 0) return;
 
     const blocks = getReaderContentBlocks();
     strokes.forEach((st) => {
@@ -7382,11 +7797,18 @@
       return;
     }
 
+    const activeConvertMode = state.settings.convertMode || 's2twp';
+    const bookIsServerConverted = state.currentBook._serverConvertMode === activeConvertMode;
+
     // Render Handwriting Stroke Chapters summary if any
     strokeChapters.forEach(([chIdxStr, arr]) => {
       const chIdx = parseInt(chIdxStr, 10);
       const chObj = state.currentBook.chapters?.[chIdx];
-      const chTitle = convertStr(chObj ? chObj.originalTitle || chObj.title : `第 ${chIdx + 1} 章`);
+      const chTitle = chObj
+        ? bookIsServerConverted
+          ? chObj.title
+          : convertStr(chObj.originalTitle || chObj.title)
+        : `第 ${chIdx + 1} 章`;
 
       const card = document.createElement('div');
       card.className = 'bookmark-card';
@@ -7466,53 +7888,211 @@
     });
   }
 
-  function renderDrawerToc() {
-    const listEl = document.getElementById('drawer-toc-list');
-    if (!state.currentBook || !state.currentBook.chapters) {
-      listEl.innerHTML = '';
+  const TOC_ROW_HEIGHT = 42;
+  const TOC_OVERSCAN = 8;
+  const tocVirtualState = {
+    filtered: [],
+    isComic: false,
+    dirty: true,
+    activeIndex: -1,
+    activeTocEl: null,
+    spacerEl: null,
+    windowEl: null,
+    lastStart: -1,
+    lastEnd: -1,
+    lastKey: '',
+    scrollRaf: null,
+    bound: false
+  };
+
+  function isTocDrawerVisible() {
+    const drawer = document.getElementById('toc-drawer');
+    return Boolean(drawer && drawer.classList.contains('open') && state.activeDrawerTab === 'toc');
+  }
+
+  function markDrawerTocDirty() {
+    tocVirtualState.dirty = true;
+    tocVirtualState.lastKey = '';
+  }
+
+  function bindTocVirtualListeners(listEl) {
+    if (tocVirtualState.bound || !listEl) return;
+    tocVirtualState.bound = true;
+
+    // Single delegated click listener for all virtualized chapter rows
+    listEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('.toc-item');
+      if (!btn) return;
+      const chIdx = parseInt(btn.dataset.chIndex, 10);
+      if (isNaN(chIdx)) return;
+      closeDrawer();
+      loadAndRenderChapter(chIdx, 0);
+    });
+
+    listEl.addEventListener(
+      'scroll',
+      () => {
+        if (tocVirtualState.scrollRaf) return;
+        tocVirtualState.scrollRaf = requestAnimationFrame(() => {
+          tocVirtualState.scrollRaf = null;
+          paintTocVirtualWindow(listEl, false);
+        });
+      },
+      { passive: true }
+    );
+  }
+
+  function paintTocVirtualWindow(listEl, force = false) {
+    const items = tocVirtualState.filtered;
+    const total = items.length;
+    if (!listEl || !tocVirtualState.spacerEl || !tocVirtualState.windowEl) return;
+
+    if (total === 0) {
+      tocVirtualState.spacerEl.style.height = '0px';
+      tocVirtualState.windowEl.style.transform = 'translateY(0px)';
+      tocVirtualState.windowEl.innerHTML = '';
+      tocVirtualState.activeTocEl = null;
+      tocVirtualState.lastStart = -1;
+      tocVirtualState.lastEnd = -1;
       return;
     }
 
-    const q = state.tocSearchQuery.trim();
-    const matchToc = q ? compileBooleanQueryClient(q) : null;
-    const isComic = isComicBookActive();
-    listEl.innerHTML = '';
+    const scrollTop = listEl.scrollTop || 0;
+    const viewH = listEl.clientHeight || 600;
+    const start = Math.max(0, Math.floor(scrollTop / TOC_ROW_HEIGHT) - TOC_OVERSCAN);
+    const end = Math.min(total, Math.ceil((scrollTop + viewH) / TOC_ROW_HEIGHT) + TOC_OVERSCAN);
 
-    state.currentBook.chapters.forEach((ch) => {
-      const displayTitle = convertStr(ch.originalTitle || ch.title);
-      if (matchToc && !matchToc(`${displayTitle} ${ch.originalTitle || ''}`.toLowerCase())) return;
+    if (!force && start === tocVirtualState.lastStart && end === tocVirtualState.lastEnd) {
+      return;
+    }
+    tocVirtualState.lastStart = start;
+    tocVirtualState.lastEnd = end;
 
+    tocVirtualState.spacerEl.style.height = `${total * TOC_ROW_HEIGHT}px`;
+    tocVirtualState.windowEl.style.transform = `translateY(${start * TOC_ROW_HEIGHT}px)`;
+
+    const frag = document.createDocumentFragment();
+    const isComic = tocVirtualState.isComic;
+    const activeIdx = tocVirtualState.activeIndex;
+    let newActiveEl = null;
+
+    for (let i = start; i < end; i++) {
+      const entry = items[i];
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = `toc-item ${
-        state.currentChapter && state.currentChapter.index === ch.index ? 'active' : ''
-      }`;
-      btn.dataset.chIndex = ch.index;
-      const countText = isComic
-        ? `${ch.pageCount || ch.wordCount || 0} 頁`
-        : `${ch.wordCount || 0} 字`;
-      btn.innerHTML = `
-        <span class="toc-item-title">${escapeHtml(displayTitle)}</span>
-        <span class="toc-item-words">${countText}</span>
-      `;
-      btn.addEventListener('click', () => {
-        closeDrawer();
-        loadAndRenderChapter(ch.index, 0);
-      });
-      listEl.appendChild(btn);
-    });
+      const isActive = entry.index === activeIdx;
+      btn.className = isActive ? 'toc-item active' : 'toc-item';
+      btn.dataset.chIndex = entry.index;
+      const countText = isComic ? `${entry.count} 頁` : `${entry.count} 字`;
+      btn.innerHTML = `<span class="toc-item-title">${escapeHtml(entry.displayTitle)}</span><span class="toc-item-words">${countText}</span>`;
+      if (isActive) newActiveEl = btn;
+      frag.appendChild(btn);
+    }
+
+    tocVirtualState.windowEl.innerHTML = '';
+    tocVirtualState.windowEl.appendChild(frag);
+    tocVirtualState.activeTocEl = newActiveEl;
+  }
+
+  function renderDrawerToc(force = false) {
+    const listEl = document.getElementById('drawer-toc-list');
+    if (!listEl) return;
+    bindTocVirtualListeners(listEl);
+
+    if (!state.currentBook || !state.currentBook.chapters) {
+      tocVirtualState.filtered = [];
+      tocVirtualState.dirty = false;
+      tocVirtualState.lastKey = '';
+      tocVirtualState.activeTocEl = null;
+      listEl.innerHTML = '';
+      tocVirtualState.spacerEl = null;
+      tocVirtualState.windowEl = null;
+      return;
+    }
+
+    if (!force && !isTocDrawerVisible()) {
+      tocVirtualState.dirty = true;
+      return;
+    }
+
+    const activeConvertMode = state.settings.convertMode || 's2twp';
+    const q = (state.tocSearchQuery || '').trim();
+    const renderKey = `${state.currentBook.id}:${activeConvertMode}:${q}:${state.currentBook.chapters.length}`;
+    const needRebuild = force || tocVirtualState.dirty || renderKey !== tocVirtualState.lastKey;
+
+    if (!tocVirtualState.spacerEl || !tocVirtualState.windowEl || !listEl.contains(tocVirtualState.spacerEl)) {
+      listEl.innerHTML = '';
+      const spacer = document.createElement('div');
+      spacer.className = 'toc-virtual-spacer';
+      const win = document.createElement('div');
+      win.className = 'toc-virtual-window';
+      spacer.appendChild(win);
+      listEl.appendChild(spacer);
+      tocVirtualState.spacerEl = spacer;
+      tocVirtualState.windowEl = win;
+    }
+
+    if (needRebuild) {
+      const matchToc = q ? compileBooleanQueryClient(q) : null;
+      const isServerConverted = state.currentBook._serverConvertMode === activeConvertMode;
+      const filtered = [];
+      const chapters = state.currentBook.chapters;
+      const isComic = isComicBookActive();
+
+      for (let i = 0; i < chapters.length; i++) {
+        const ch = chapters[i];
+        const displayTitle = isServerConverted
+          ? ch.title
+          : convertStr(ch.originalTitle || ch.title);
+        if (matchToc && !matchToc(`${displayTitle} ${ch.originalTitle || ''}`.toLowerCase())) {
+          continue;
+        }
+        filtered.push({
+          index: ch.index,
+          displayTitle,
+          count: isComic ? ch.pageCount || ch.wordCount || 0 : ch.wordCount || 0
+        });
+      }
+
+      tocVirtualState.filtered = filtered;
+      tocVirtualState.isComic = isComic;
+      tocVirtualState.dirty = false;
+      tocVirtualState.lastKey = renderKey;
+      tocVirtualState.activeIndex = state.currentChapter ? state.currentChapter.index : -1;
+
+      if (!q && tocVirtualState.activeIndex >= 0) {
+        const activePos = filtered.findIndex((x) => x.index === tocVirtualState.activeIndex);
+        if (activePos >= 0) {
+          const viewH = listEl.clientHeight || 600;
+          listEl.scrollTop = Math.max(0, activePos * TOC_ROW_HEIGHT - Math.floor(viewH / 2) + TOC_ROW_HEIGHT / 2);
+        } else {
+          listEl.scrollTop = 0;
+        }
+      } else {
+        listEl.scrollTop = 0;
+      }
+      paintTocVirtualWindow(listEl, true);
+    } else {
+      highlightActiveTocItem();
+      paintTocVirtualWindow(listEl, false);
+    }
   }
 
   function highlightActiveTocItem() {
-    const listEl = document.getElementById('drawer-toc-list');
-    if (!listEl || !state.currentChapter) return;
-    listEl.querySelectorAll('.toc-item').forEach((el) => {
-      if (parseInt(el.dataset.chIndex, 10) === state.currentChapter.index) {
-        el.classList.add('active');
-      } else {
-        el.classList.remove('active');
+    if (!state.currentChapter) return;
+    const nextIdx = state.currentChapter.index;
+    tocVirtualState.activeIndex = nextIdx;
+    if (tocVirtualState.activeTocEl) {
+      tocVirtualState.activeTocEl.classList.remove('active');
+      tocVirtualState.activeTocEl = null;
+    }
+    if (tocVirtualState.windowEl && isTocDrawerVisible()) {
+      const target = tocVirtualState.windowEl.querySelector(`.toc-item[data-ch-index="${nextIdx}"]`);
+      if (target) {
+        target.classList.add('active');
+        tocVirtualState.activeTocEl = target;
       }
-    });
+    }
   }
 
   function addBookmarkAtCurrentPosition() {
@@ -7530,6 +8110,8 @@
       if (isComicPagedMode()) {
         const curP = state.currentComicPages[state.comicCurrentPage];
         excerpt = `第 ${state.comicCurrentPage + 1} / ${totalP} 頁${curP?.alt ? ` · ${curP.alt}` : ''}`;
+      } else if (state.comicPageObserverActive && state.comicVisiblePageIndex > 0) {
+        excerpt = `第 ${Math.min(totalP, state.comicVisiblePageIndex)} / ${totalP} 頁`;
       } else {
         const pageWraps = document.querySelectorAll('#chapter-body .comic-page-wrapper');
         for (const wrap of pageWraps) {
@@ -7870,13 +8452,17 @@
       if (mode === 'double' && state.comicCurrentPage + 1 < total) {
         infoEl.textContent = `${state.comicCurrentPage + 1}-${state.comicCurrentPage + 2} / ${total} 頁`;
       } else if (mode === 'scroll') {
-        const wraps = document.querySelectorAll('#chapter-body .comic-page-wrapper');
         let currentVisiblePage = 1;
-        for (const w of wraps) {
-          const r = w.getBoundingClientRect();
-          if (r.bottom > 40) {
-            currentVisiblePage = (parseInt(w.dataset.pageIndex, 10) || 0) + 1;
-            break;
+        if (state.comicPageObserverActive && state.comicVisiblePageIndex > 0) {
+          currentVisiblePage = Math.min(total, state.comicVisiblePageIndex);
+        } else {
+          const wraps = document.querySelectorAll('#chapter-body .comic-page-wrapper');
+          for (const w of wraps) {
+            const r = w.getBoundingClientRect();
+            if (r.bottom > 40) {
+              currentVisiblePage = (parseInt(w.dataset.pageIndex, 10) || 0) + 1;
+              break;
+            }
           }
         }
         infoEl.textContent = `${currentVisiblePage} / ${total} 頁`;
@@ -8646,7 +9232,8 @@
       }
     });
 
-    // Scroll listener for progress ribbon & auto-sync (both window and vertical #reader-canvas)
+    // Scroll listener for progress ribbon & auto-sync (rAF-throttled for smooth 60fps/e-ink scrolling)
+    let readerScrollRaf = null;
     const handleReaderScroll = () => {
       if (!document.getElementById('reader-view').classList.contains('active')) return;
       if (isComicScrollTrapActive()) {
@@ -8664,10 +9251,15 @@
         }
         return;
       }
-      updateScrollRibbon();
-      if (!state.isRestoringScroll) {
-        scheduleProgressSync();
-      }
+      if (readerScrollRaf) return;
+      readerScrollRaf = requestAnimationFrame(() => {
+        readerScrollRaf = null;
+        if (!document.getElementById('reader-view').classList.contains('active')) return;
+        updateScrollRibbon();
+        if (!state.isRestoringScroll) {
+          scheduleProgressSync();
+        }
+      });
     };
 
     const nativeWindowScrollBy = window.scrollBy.bind(window);
@@ -9243,14 +9835,54 @@
     if (svgEl && stageEl) {
       let currentPoints = [];
       let activePathEl = null;
+      let activePathD = '';
+      let activeStageRect = null;
+      let activeStageWidth = 720;
+      let activeStageHeight = 900;
+      let eraserCache = null;
 
-      const getNormalizedPoint = (e) => {
-        const rect = stageEl.getBoundingClientRect();
+      const computeStageMetrics = () => {
+        const sRect = stageEl.getBoundingClientRect();
+        const w = Math.max(
+          1,
+          Math.round(sRect.width) || stageEl.scrollWidth || stageEl.clientWidth || 720
+        );
+        const h = Math.max(
+          1,
+          Math.round(sRect.height) || stageEl.scrollHeight || stageEl.clientHeight || 900
+        );
+        return { rect: sRect, w, h };
+      };
+
+      const getNormalizedPoint = (e, rectCache = null) => {
+        const rect = rectCache || stageEl.getBoundingClientRect();
         const w = Math.max(1, rect.width);
         const h = Math.max(1, rect.height);
         const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / w));
         const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / h));
         return [Number(nx.toFixed(4)), Number(ny.toFixed(4))];
+      };
+
+      const buildEraserStrokeEntries = (strokes, rect, w, h, blocks) => {
+        return strokes.map((st) => {
+          const polylines = projectStrokePolylines(st, stageEl, w, h, blocks, rect);
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (let p = 0; p < polylines.length; p++) {
+            const poly = polylines[p];
+            for (let i = 0; i < poly.length; i++) {
+              const x = poly[i][0];
+              const y = poly[i][1];
+              if (x < minX) minX = x;
+              if (y < minY) minY = y;
+              if (x > maxX) maxX = x;
+              if (y > maxY) maxY = y;
+            }
+          }
+          return { stroke: st, polylines, minX, minY, maxX, maxY };
+        });
       };
 
       const eraseStrokeNearPoint = (nx, ny) => {
@@ -9260,35 +9892,73 @@
         const strokes = bookAnnot.strokes[chIdx] || [];
         if (strokes.length === 0) return;
 
-        const rect = stageEl.getBoundingClientRect();
-        const w = Math.max(1, Math.round(rect.width) || stageEl.scrollWidth || stageEl.clientWidth || 720);
-        const h = Math.max(1, Math.round(rect.height) || stageEl.scrollHeight || stageEl.clientHeight || 900);
+        if (
+          !eraserCache ||
+          eraserCache.bookId !== state.currentBook.id ||
+          eraserCache.chIdx !== chIdx ||
+          eraserCache.strokeCount !== strokes.length
+        ) {
+          const m = computeStageMetrics();
+          const blocks = getReaderContentBlocks();
+          eraserCache = {
+            bookId: state.currentBook.id,
+            chIdx,
+            strokeCount: strokes.length,
+            rect: m.rect,
+            w: m.w,
+            h: m.h,
+            entries: buildEraserStrokeEntries(strokes, m.rect, m.w, m.h, blocks)
+          };
+        }
+
+        const { w, h, entries } = eraserCache;
         const px = nx * w;
         const py = ny * h;
-        const hitRadiusSq = 22 * 22;
-        const blocks = getReaderContentBlocks();
+        const hitRadius = 22;
+        const hitRadiusSq = hitRadius * hitRadius;
 
-        const beforeLen = strokes.length;
-        bookAnnot.strokes[chIdx] = strokes.filter((st) => {
-          const polylines = projectStrokePolylines(st, stageEl, w, h, blocks, rect);
-          for (const poly of polylines) {
-            for (let i = 0; i < poly.length; i++) {
-              const p1 = poly[i];
-              const dx = p1[0] - px;
-              const dy = p1[1] - py;
-              if (dx * dx + dy * dy <= hitRadiusSq) return false;
-              if (i + 1 < poly.length) {
-                const p2 = poly[i + 1];
-                if (distancePointToSegmentSq(px, py, p1[0], p1[1], p2[0], p2[1]) <= hitRadiusSq) {
-                  return false;
+        const keptEntries = [];
+        const keptStrokes = [];
+        for (let eIdx = 0; eIdx < entries.length; eIdx++) {
+          const entry = entries[eIdx];
+          let hit = false;
+          if (
+            px >= entry.minX - hitRadius &&
+            px <= entry.maxX + hitRadius &&
+            py >= entry.minY - hitRadius &&
+            py <= entry.maxY + hitRadius
+          ) {
+            const polylines = entry.polylines;
+            for (let p = 0; p < polylines.length && !hit; p++) {
+              const poly = polylines[p];
+              for (let i = 0; i < poly.length; i++) {
+                const p1 = poly[i];
+                const dx = p1[0] - px;
+                const dy = p1[1] - py;
+                if (dx * dx + dy * dy <= hitRadiusSq) {
+                  hit = true;
+                  break;
+                }
+                if (i + 1 < poly.length) {
+                  const p2 = poly[i + 1];
+                  if (distancePointToSegmentSq(px, py, p1[0], p1[1], p2[0], p2[1]) <= hitRadiusSq) {
+                    hit = true;
+                    break;
+                  }
                 }
               }
             }
           }
-          return true;
-        });
+          if (!hit) {
+            keptEntries.push(entry);
+            keptStrokes.push(entry.stroke);
+          }
+        }
 
-        if (bookAnnot.strokes[chIdx].length !== beforeLen) {
+        if (keptStrokes.length !== strokes.length) {
+          bookAnnot.strokes[chIdx] = keptStrokes;
+          eraserCache.entries = keptEntries;
+          eraserCache.strokeCount = keptStrokes.length;
           renderChapterHandwritingSVG();
           pushCloudSync();
           renderDrawerNotes();
@@ -9303,23 +9973,20 @@
         svgEl.setPointerCapture(e.pointerId);
         state.isDrawingStroke = true;
 
-        const pt = getNormalizedPoint(e);
+        const m = computeStageMetrics();
+        activeStageRect = m.rect;
+        activeStageWidth = m.w;
+        activeStageHeight = m.h;
+
+        const pt = getNormalizedPoint(e, activeStageRect);
         if (state.annotTool === 'eraser') {
+          eraserCache = null;
           eraseStrokeNearPoint(pt[0], pt[1]);
           return;
         }
 
         currentPoints = [pt];
-        const sRect = stageEl.getBoundingClientRect();
-        const stageWidth = Math.max(
-          1,
-          Math.round(sRect.width) || stageEl.scrollWidth || stageEl.clientWidth || 720
-        );
-        const stageHeight = Math.max(
-          1,
-          Math.round(sRect.height) || stageEl.scrollHeight || stageEl.clientHeight || 900
-        );
-        svgEl.setAttribute('viewBox', `0 0 ${stageWidth} ${stageHeight}`);
+        svgEl.setAttribute('viewBox', `0 0 ${activeStageWidth} ${activeStageHeight}`);
 
         activePathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         const hex = STROKE_COLORS[state.annotColor] || STROKE_COLORS.yellow;
@@ -9332,14 +9999,15 @@
           activePathEl.setAttribute('stroke-width', '3.2');
           activePathEl.setAttribute('stroke-opacity', '0.92');
         }
-        activePathEl.setAttribute('d', `M ${(pt[0] * stageWidth).toFixed(1)} ${(pt[1] * stageHeight).toFixed(1)}`);
+        activePathD = `M ${(pt[0] * activeStageWidth).toFixed(1)} ${(pt[1] * activeStageHeight).toFixed(1)}`;
+        activePathEl.setAttribute('d', activePathD);
         svgEl.appendChild(activePathEl);
       });
 
       svgEl.addEventListener('pointermove', (e) => {
         if (!state.isDrawingStroke) return;
         e.preventDefault();
-        const pt = getNormalizedPoint(e);
+        const pt = getNormalizedPoint(e, activeStageRect);
 
         if (state.annotTool === 'eraser') {
           eraseStrokeNearPoint(pt[0], pt[1]);
@@ -9348,19 +10016,8 @@
 
         if (!activePathEl) return;
         currentPoints.push(pt);
-        const sRect = stageEl.getBoundingClientRect();
-        const stageWidth = Math.max(
-          1,
-          Math.round(sRect.width) || stageEl.scrollWidth || stageEl.clientWidth || 720
-        );
-        const stageHeight = Math.max(
-          1,
-          Math.round(sRect.height) || stageEl.scrollHeight || stageEl.clientHeight || 900
-        );
-        const d = currentPoints
-          .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${(p[0] * stageWidth).toFixed(1)} ${(p[1] * stageHeight).toFixed(1)}`)
-          .join(' ');
-        activePathEl.setAttribute('d', d);
+        activePathD += ` L ${(pt[0] * activeStageWidth).toFixed(1)} ${(pt[1] * activeStageHeight).toFixed(1)}`;
+        activePathEl.setAttribute('d', activePathD);
       });
 
       const finishStroke = (e) => {
@@ -9370,7 +10027,11 @@
           svgEl.releasePointerCapture(e.pointerId);
         } catch (_) {}
 
-        if (state.annotTool === 'eraser') return;
+        if (state.annotTool === 'eraser') {
+          eraserCache = null;
+          activeStageRect = null;
+          return;
+        }
 
         if (currentPoints.length >= 2 && state.currentBook && state.currentChapter) {
           const bookAnnot = getBookAnnotations(state.currentBook.id);
@@ -9378,15 +10039,8 @@
           if (!Array.isArray(bookAnnot.strokes[chIdx])) {
             bookAnnot.strokes[chIdx] = [];
           }
-          const sRect = stageEl.getBoundingClientRect();
-          const stageWidth = Math.max(
-            1,
-            Math.round(sRect.width) || stageEl.scrollWidth || stageEl.clientWidth || 720
-          );
-          const stageHeight = Math.max(
-            1,
-            Math.round(sRect.height) || stageEl.scrollHeight || stageEl.clientHeight || 900
-          );
+          const stageWidth = activeStageWidth;
+          const stageHeight = activeStageHeight;
           const writingMode = getCurrentStrokeWritingMode();
           const tool = state.annotTool === 'highlighter' ? 'highlighter' : 'pen';
           const pixelPoints = currentPoints.map(([nx, ny]) => [nx * stageWidth, ny * stageHeight]);
@@ -9407,6 +10061,7 @@
             strokeRecord.anchor = anchor;
           }
           bookAnnot.strokes[chIdx].push(strokeRecord);
+          eraserCache = null;
           pushCloudSync();
           renderDrawerNotes();
         } else if (activePathEl) {
@@ -9414,6 +10069,8 @@
         }
         currentPoints = [];
         activePathEl = null;
+        activePathD = '';
+        activeStageRect = null;
       };
 
       svgEl.addEventListener('pointerup', finishStroke);
@@ -9437,9 +10094,14 @@
       tabNotesBtn.addEventListener('click', () => switchDrawerTab('notes'));
     }
 
+    let tocSearchTimer = null;
     document.getElementById('toc-search-input').addEventListener('input', (e) => {
       state.tocSearchQuery = e.target.value;
-      renderDrawerToc();
+      if (tocSearchTimer) clearTimeout(tocSearchTimer);
+      tocSearchTimer = setTimeout(() => {
+        tocSearchTimer = null;
+        renderDrawerToc(true);
+      }, 120);
     });
 
     // Reader Settings Popover Controls
@@ -10034,7 +10696,7 @@
         });
 
         if (res.ok || res.status === 207) {
-          const foundBooks = await listDirectWebdavBooks('/', 0, 2, tempCfg);
+          const foundBooks = await listDirectWebdavBooks('/', 0, 2, tempCfg, { bypassCache: true });
           resSpan.textContent = `✅ WebDAV 連線成功！在「${inputPath}」及子資料夾共偵測到 ${foundBooks.length} 本小說。`;
           resSpan.style.color = 'var(--success)';
         } else if (res.status === 405) {
@@ -10120,8 +10782,9 @@
       }
 
       closeModals();
+      clearDirectWebdavListCache();
       showToast('設定已儲存，正在重新同步書庫與閱讀進度...');
-      await loadLibrary();
+      await loadLibrary(state.currentPage, false, { syncMeta: true });
     });
 
     // Upload Book Modal
@@ -10173,6 +10836,7 @@
           await loadLibrary();
         } else {
           // Pure static mode: parse in memory immediately without backend
+          await ensureOpenCC().catch(() => {});
           const lowerFileName = file.name.toLowerCase();
           const ext = lowerFileName.endsWith('.epub')
             ? 'epub'
@@ -10280,9 +10944,13 @@
       selectAllBtn.addEventListener('click', () => {
         document.querySelectorAll('#books-grid .book-card[data-book-id]').forEach((el) => {
           state.selectedBookIds.add(el.dataset.bookId);
+          el.classList.add('selected');
+          const badge = el.querySelector('.book-select-badge');
+          if (badge) badge.textContent = '✓';
+          const action = el.querySelector('.book-read-action');
+          if (action) action.textContent = '已選取';
         });
         renderBatchStatusBar();
-        renderBooksGrid();
       });
     }
 
@@ -10572,7 +11240,6 @@
   // 12. Bootstrap Application
   // ==========================================================================
   document.addEventListener('DOMContentLoaded', () => {
-    initOpenCC();
     applyReaderSettingsToDOM();
     bindEvents();
     if ('serviceWorker' in navigator && window.isSecureContext) {
@@ -10585,6 +11252,6 @@
         renderStatusFilterTabs();
       })
       .catch(() => {});
-    loadLibrary();
+    loadLibrary(1, false, { syncMeta: true });
   });
 })();

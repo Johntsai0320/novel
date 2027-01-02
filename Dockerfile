@@ -2,15 +2,20 @@ FROM node:20-alpine
 
 WORKDIR /app
 
+# Create mount points and app directory owned by node so we avoid slow recursive chown
+RUN mkdir -p /novels /data && chown node:node /app /novels /data
+
+USER node
+
 # Copy package manifests and install production dependencies
-COPY package.json package-lock.json* ./
-RUN npm install --omit=dev
+COPY --chown=node:node package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
 
 # Copy application source
-COPY server ./server
-COPY public ./public
-COPY scripts ./scripts
-COPY novels ./novels
+COPY --chown=node:node server ./server
+COPY --chown=node:node public ./public
+COPY --chown=node:node scripts ./scripts
+COPY --chown=node:node novels ./novels
 
 # Default environment variables for NAS deployment
 ENV NODE_ENV=production
@@ -19,14 +24,9 @@ ENV NOVELS_DIR=/novels
 ENV DATA_DIR=/data
 ENV NODE_OPTIONS="--max-old-space-size=512"
 
-# Create mount points for NAS novels folder and sync data folder and drop root privileges
-RUN mkdir -p /novels /data && chown -R node:node /app /novels /data
-
-USER node
-
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1
 
 CMD ["node", "server/index.js"]
